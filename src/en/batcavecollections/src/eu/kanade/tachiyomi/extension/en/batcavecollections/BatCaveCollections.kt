@@ -91,30 +91,45 @@ abstract class BatCaveCollections : KeiSource() {
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val doc = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
-        return SMangaUpdate(parseGuideDetails(doc), parseGuideChapters(doc))
-    }
+        val firstDoc = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
 
+        val totalPages = firstDoc.select("div.pagination__pages a[href]")
+            .mapNotNull { it.text().toIntOrNull() }
+            .maxOrNull() ?: 1
+
+        val allItems = firstDoc.select(".folder-item > a[href]").toMutableList()
+
+        for (page in 2..totalPages) {
+            val pageUrl = baseUrl.toHttpUrl().newBuilder()
+                .addPathSegment("folder")
+                .addPathSegment(manga.url.substringAfter("/folder/").substringBefore("/"))
+                .addPathSegment("page")
+                .addPathSegment(page.toString())
+                .addPathSegment("")
+                .build()
+
+            val pageDoc = client.get(pageUrl, Fetch.DOCUMENT).asJsoup()
+            allItems.addAll(pageDoc.select(".folder-item > a[href]"))
+        }
+
+        val allChapters = allItems
+            .distinctBy { it.attr("href") }
+            .mapIndexed { index, a ->
+                SChapter.create().apply {
+                    url = a.attr("href").substringBefore("?")
+                    name = a.selectFirst(".poster__title")?.text()?.takeIf { it.isNotBlank() }
+                        ?: "Issue ${index + 1}"
+                    chapter_number = (index + 1).toFloat()
+                }
+            }.reversed()
+
+        return SMangaUpdate(parseGuideDetails(firstDoc), allChapters)
+    }
     private fun parseGuideDetails(doc: Document): SManga = SManga.create().apply {
         setUrlWithoutDomain(doc.location())
         title = doc.selectFirst("h1.sect__title")!!.text()
         thumbnail_url = doc.selectFirst("meta[property='og:image']")?.attr("content")
         author = doc.selectFirst(".folder-static a[href^='/user/']")?.text()
-
-        description = buildString {
-            append("Reading guide with ${doc.select(".folder-item").size} issues")
-            doc.selectFirst("[data-folder-descr]")?.attr("data-folder-descr")
-                ?.replace("/---/", "\n")
-                ?.trim()
-                ?.takeIf { it.isNotEmpty() }
-                ?.let {
-                    appendLine()
-                    appendLine()
-                    append(it)
-                }
-        }
-
-        genre = "Comic, Reading guide"
         status = SManga.UNKNOWN
     }
 
