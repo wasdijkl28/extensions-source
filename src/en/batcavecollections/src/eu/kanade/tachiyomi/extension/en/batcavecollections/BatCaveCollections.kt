@@ -130,6 +130,7 @@ abstract class BatCaveCollections : KeiSource() {
         title = doc.selectFirst("h1.sect__title")!!.text()
         thumbnail_url = doc.selectFirst("meta[property='og:image']")?.attr("content")
         author = doc.selectFirst(".folder-static a[href^='/user/']")?.text()
+        genre = "Comic, Collection"
         status = SManga.UNKNOWN
     }
 
