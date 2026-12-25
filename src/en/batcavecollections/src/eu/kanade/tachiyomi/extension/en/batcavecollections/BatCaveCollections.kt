@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.extension.en.batcavecollections
 
+import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
@@ -12,9 +13,17 @@ import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.source.KeiSource
 import keiyoushi.utils.asJsoup
+import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonRequestBody
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -34,7 +43,11 @@ abstract class BatCaveCollections : KeiSource() {
 
     override suspend fun getLatestUpdates(page: Int): MangasPage = fetchGuides(page, null)
 
-    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage = fetchGuides(page, query.trim().takeIf { it.isNotEmpty() })
+    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
+        val text = query.trim().takeIf { it.isNotEmpty() }
+        val creator = filters.firstInstanceOrNull<CreatorFilter>()?.state?.trim()?.takeIf { it.isNotEmpty() }
+        return if (creator != null) fetchGuidesByCreator(text, creator) else fetchGuides(page, text)
+    }
 
     private suspend fun fetchGuides(page: Int, query: String?): MangasPage {
         // The site's search box needs at least 2 characters
@@ -75,6 +88,48 @@ abstract class BatCaveCollections : KeiSource() {
         }
 
         return MangasPage(entries, hasNextPage)
+    }
+
+    // ============================ Creator filter ============================
+
+    private suspend fun fetchGuidesByCreator(query: String?, creator: String): MangasPage {
+        if (query != null && query.length < 2) {
+            return MangasPage(emptyList(), false)
+        }
+
+        val all = scanGuides(query)
+
+        val matches = all
+            .filter { it.author?.contains(creator, ignoreCase = true) == true }
+            .distinctBy { it.url }
+
+        return MangasPage(matches, false)
+    }
+
+    // Walks every page using fetchGuides, a few pages at a time, until the site says there are no more
+    private suspend fun scanGuides(query: String?): List<SManga> {
+        val first = fetchGuides(1, query)
+        val all = first.mangas.toMutableList()
+        var hasNext = first.hasNextPage
+        var page = 2
+
+        while (hasNext) {
+            val batch = (page until page + SCAN_CONCURRENCY).toList()
+            val results = coroutineScope {
+                batch.map { p -> async { runCatching { fetchGuides(p, query) }.getOrNull() } }.awaitAll()
+            }
+            for (result in results) {
+                if (result == null) {
+                    hasNext = false
+                    break
+                }
+                all += result.mangas
+                hasNext = result.hasNextPage
+                if (!hasNext) break
+            }
+            page += SCAN_CONCURRENCY
+        }
+        return all
     }
 
     // ============================== Details ==============================
@@ -130,8 +185,32 @@ abstract class BatCaveCollections : KeiSource() {
         title = doc.selectFirst("h1.sect__title")!!.text()
         thumbnail_url = doc.selectFirst("meta[property='og:image']")?.attr("content")
         author = doc.selectFirst(".folder-static a[href^='/user/']")?.text()
+        description = parseGuideDescription(doc)
         genre = "Comic, Collection"
         status = SManga.UNKNOWN
+    }
+
+    private fun parseGuideDescription(doc: Document): String? {
+        val fromPage = doc.selectFirst(".folder__descr")?.text()
+
+        val fromData = doc.selectFirst("script:containsData(window.__FOLDERDATA__)")?.data()?.let { script ->
+            runCatching {
+                script
+                    .substringAfter("window.__FOLDERDATA__ = ")
+                    .substringBeforeLast(";")
+                    .trim()
+                    .parseAs<JsonObject>()["folder"]
+                    ?.jsonObject?.get("descr")
+                    ?.jsonPrimitive?.contentOrNull
+            }.getOrNull()
+        }
+
+        val fromButton = doc.selectFirst("[data-folder-descr]")?.attr("data-folder-descr")
+
+        return listOf(fromPage, fromData, fromButton)
+            .firstOrNull { !it.isNullOrBlank() }
+            ?.replace("/---/", "\n")
+            ?.trim()
     }
 
     private fun parseGuideChapters(doc: Document): List<SChapter> {
@@ -164,9 +243,13 @@ abstract class BatCaveCollections : KeiSource() {
     }
 
     // ============================== Filters ==============================
-    override fun getFilterList(data: JsonElement?): FilterList = FilterList()
+    override fun getFilterList(data: JsonElement?): FilterList = FilterList(
+        Filter.Header("Creator scans every guide, so the first search can take up to a minute"),
+        CreatorFilter(),
+    )
 
     companion object {
         private val intRegex = Regex("""^\d+""")
+        private const val SCAN_CONCURRENCY = 3
     }
 }

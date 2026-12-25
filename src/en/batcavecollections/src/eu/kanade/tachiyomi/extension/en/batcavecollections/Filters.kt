@@ -112,3 +112,5 @@ private val sorts = listOf(
     "Comments" to "comm_num",
     "Title" to "title",
 )
+
+class CreatorFilter : Filter.Text("Creator (username)")
