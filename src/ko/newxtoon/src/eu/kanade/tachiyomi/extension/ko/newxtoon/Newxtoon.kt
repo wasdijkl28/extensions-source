@@ -2,19 +2,17 @@ package eu.kanade.tachiyomi.extension.ko.newxtoon
 
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.parseAs
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
 import okhttp3.Headers
 import okhttp3.HttpUrl
@@ -24,9 +22,9 @@ import org.jsoup.nodes.Document
 @Source
 abstract class Newxtoon : KeiSource() {
 
-    override suspend fun getPopularManga(page: Int): MangasPage = getComicList(page, "popular")
+    override suspend fun getPopularMangaList(page: Int): MangasPage = getComicList(page, "popular")
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = getComicList(page, "latest")
+    override suspend fun getLatestMangaList(page: Int): MangasPage = getComicList(page, "latest")
 
     private suspend fun getComicList(page: Int, sort: String): MangasPage {
         val url = "$baseUrl/comics".toHttpUrl().newBuilder()
@@ -66,23 +64,22 @@ abstract class Newxtoon : KeiSource() {
             SManga.create().apply {
                 url = element.absUrl("href").toHttpUrl().pathSegments[1]
                 title = element.selectFirst("h3")!!.text()
-                thumbnail_url = element.selectFirst("img.cover-image")?.absUrl("src")
+                thumbnailUrl = element.selectFirst("img.cover-image")?.absUrl("src")
             }
         }
         val hasNextPage = document.selectFirst("nav[data-site-pagination] a[aria-label=다음 페이지]") != null
         return MangasPage(mangas, hasNextPage)
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
-        val details = async { if (fetchDetails) parseMangaDetails(manga, client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()) else manga }
-        val chapterList = async { if (fetchChapters) getChapterList(manga) else chapters }
-        SMangaUpdate(details.await(), chapterList.await())
-    }
+    ): SMangaUpdate = SMangaUpdate(
+        manga = { if (fetchDetails) parseMangaDetails(manga, client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()) else manga },
+        chapters = { if (fetchChapters) getChapterList(manga) else chapters },
+    )
 
     override fun getMangaUrl(manga: SManga): String = "$baseUrl/comics/${manga.url}"
 
@@ -91,15 +88,15 @@ abstract class Newxtoon : KeiSource() {
         return SManga.create().apply {
             url = manga.url
             title = info.selectFirst("#comic-title")!!.text()
-            thumbnail_url = info.selectFirst("img[alt$=표지]")?.absUrl("src")
+            thumbnailUrl = info.selectFirst("img[alt$=표지]")?.absUrl("src")
             author = info.select("#comic-title + p a").joinToString { it.text() }.ifEmpty { null }
             description = info.selectFirst("[data-comic-description]")?.wholeText()?.trim()
-            genre = info.select("a[href*=/comics?category=]").joinToString { it.text() }.ifEmpty { null }
+            genres = info.select("a[href*=/comics?category=]").map { it.text() }
             status = when {
-                info.selectFirst("strong:containsOwn(완결)") != null -> SManga.COMPLETED
-                info.selectFirst("strong:containsOwn(연재중)") != null -> SManga.ONGOING
-                info.selectFirst("strong:containsOwn(휴재)") != null -> SManga.ON_HIATUS
-                else -> SManga.UNKNOWN
+                info.selectFirst("strong:containsOwn(완결)") != null -> SManga.Status.COMPLETED
+                info.selectFirst("strong:containsOwn(연재중)") != null -> SManga.Status.ONGOING
+                info.selectFirst("strong:containsOwn(휴재)") != null -> SManga.Status.ON_HIATUS
+                else -> SManga.Status.UNKNOWN
             }
         }
     }

@@ -2,13 +2,16 @@ package eu.kanade.tachiyomi.multisrc.madara
 
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.SManga
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.post
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.SManga
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.firstInstanceOrNull
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
 import okhttp3.FormBody
 
@@ -22,9 +25,19 @@ abstract class Madara : MadaraBase() {
         Search,
     }
 
-    override suspend fun getPopularManga(page: Int) = ajaxList(page, BrowseMode.Popular)
-    override suspend fun getLatestUpdates(page: Int) = ajaxList(page, BrowseMode.Latest)
-    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList) = ajaxList(page, BrowseMode.Search, query, filters)
+    override suspend fun getPopularMangaList(page: Int) = ajaxList(page, BrowseMode.Popular)
+    override suspend fun getLatestMangaList(page: Int) = ajaxList(page, BrowseMode.Latest)
+    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
+        if (query.isBlank()) return ajaxList(page, BrowseMode.Search, query, filters)
+        // WordPress search skips alternative names, which WP Manga keeps in post meta
+        val pages = coroutineScope {
+            awaitAll(
+                async { ajaxList(page, BrowseMode.Search, query, filters) },
+                async { ajaxList(page, BrowseMode.Search, query, filters, byAltName = true) },
+            )
+        }
+        return MangasPage(pages.flatMap(MangasPage::mangas).distinctBy(SManga::url), pages.any(MangasPage::hasNextPage))
+    }
     override fun getHomeUrl() = "$baseUrl/$mangaSubString/?m_orderby=views"
 
     override fun getFilterList(data: JsonElement?): FilterList {
@@ -49,7 +62,7 @@ abstract class Madara : MadaraBase() {
 
     protected open val ajaxTemplate = "madara-core/content/content-archive"
 
-    private suspend fun ajaxList(page: Int, mode: BrowseMode, query: String = "", filters: FilterList = FilterList()): MangasPage {
+    private suspend fun ajaxList(page: Int, mode: BrowseMode, query: String = "", filters: FilterList = FilterList(), byAltName: Boolean = false): MangasPage {
         val body = FormBody.Builder().apply {
             add("action", "madara_load_more")
             add("page", (page - 1).toString())
@@ -67,7 +80,14 @@ abstract class Madara : MadaraBase() {
             when (mode) {
                 BrowseMode.Popular -> sort("_wp_manga_views")
                 BrowseMode.Latest -> sort("_latest_update")
-                BrowseMode.Search -> addFilters(query, filters, if (filterNonMangaItems) 1 else 0)
+                BrowseMode.Search -> addFilters(filters)
+            }
+            if (byAltName) {
+                add("vars[meta_query][alternative][key]", "_wp_manga_alternative")
+                add("vars[meta_query][alternative][value]", query)
+                add("vars[meta_query][alternative][compare]", "LIKE")
+            } else if (query.isNotBlank()) {
+                add("vars[s]", query)
             }
         }.build()
         val mangas = parseArchive(client.post("$baseUrl/wp-admin/admin-ajax.php", xhrHeaders, Fetch.XHR, body).asJsoup())
@@ -80,9 +100,7 @@ abstract class Madara : MadaraBase() {
         add("vars[order]", "DESC")
     }
 
-    private fun FormBody.Builder.addFilters(query: String, filters: FilterList, initialMetaQueryIndex: Int) {
-        if (query.isNotBlank()) add("vars[s]", query)
-        var metaQueryIndex = initialMetaQueryIndex
+    private fun FormBody.Builder.addFilters(filters: FilterList) {
         var taxonomyQueryIndex = 0
         val genres = filters.firstInstanceOrNull<GenreList>()?.state?.filter { it.state }?.map { it.slug }.orEmpty()
         filters.forEach { filter ->
@@ -94,10 +112,9 @@ abstract class Madara : MadaraBase() {
                     taxonomyQueryIndex++
                 }
                 is StatusFilter -> filter.state.filter { it.state }.map { it.slug }.takeIf(List<String>::isNotEmpty)?.let { states ->
-                    add("vars[meta_query][$metaQueryIndex][key]", "_wp_manga_status")
-                    add("vars[meta_query][$metaQueryIndex][compare]", "IN")
-                    states.forEachIndexed { i, state -> add("vars[meta_query][$metaQueryIndex][value][$i]", state) }
-                    metaQueryIndex++
+                    add("vars[meta_query][status][key]", "_wp_manga_status")
+                    add("vars[meta_query][status][compare]", "IN")
+                    states.forEachIndexed { i, state -> add("vars[meta_query][status][value][$i]", state) }
                 }
                 is SortFilter -> when (filter.key()) {
                     "latest" -> sort("_latest_update")
@@ -120,12 +137,23 @@ abstract class Madara : MadaraBase() {
                         add("vars[order]", "DESC")
                     }
                 }
-                is AdultFilter -> if (filter.state != 0) {
-                    add("vars[meta_query][$metaQueryIndex][key]", "manga_adult_content")
-                    add("vars[meta_query][$metaQueryIndex][compare]", if (filter.state == 1) "not exists" else "exists")
-                    metaQueryIndex++
+                // manga_adult_content is a list holding "yes" on adult series, empty or missing on the others
+                is AdultFilter -> when (filter.key()) {
+                    "0" -> {
+                        add("vars[meta_query][adult][relation]", "OR")
+                        add("vars[meta_query][adult][0][key]", "manga_adult_content")
+                        add("vars[meta_query][adult][0][compare]", "NOT EXISTS")
+                        add("vars[meta_query][adult][1][key]", "manga_adult_content")
+                        add("vars[meta_query][adult][1][value]", "yes")
+                        add("vars[meta_query][adult][1][compare]", "NOT LIKE")
+                    }
+                    "1" -> {
+                        add("vars[meta_query][adult][key]", "manga_adult_content")
+                        add("vars[meta_query][adult][value]", "yes")
+                        add("vars[meta_query][adult][compare]", "LIKE")
+                    }
                 }
-                is GenreConditionFilter -> if (filter.state == 1 && genres.isNotEmpty()) add("vars[tax_query][$taxonomyQueryIndex][operation]", "AND")
+                is GenreConditionFilter -> if (filter.state == 1 && genres.isNotEmpty()) add("vars[tax_query][$taxonomyQueryIndex][operator]", "AND")
                 is GenreList -> if (genres.isNotEmpty()) {
                     add("vars[tax_query][$taxonomyQueryIndex][taxonomy]", "wp-manga-genre")
                     add("vars[tax_query][$taxonomyQueryIndex][field]", "slug")
@@ -136,7 +164,7 @@ abstract class Madara : MadaraBase() {
         }
     }
 
-    override suspend fun fetchRelatedMangaList(id: String, genres: List<GenreRoute>): List<SManga> {
+    override suspend fun getRelatedMangaList(id: String, genres: List<GenreRoute>): List<SManga> {
         val body = FormBody.Builder().apply {
             add("action", "madara_load_more")
             add("page", "0")

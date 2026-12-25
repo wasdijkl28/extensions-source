@@ -6,9 +6,8 @@ plugins {
 
 keiyoushi {
     name = "OniSaga"
-    versionCode = 5
+    versionCode = 9
     contentWarning = ContentWarning.MIXED
-    libVersion = "1.6"
 
     listOf("all", "en", "fr", "ja", "pt-BR", "pt", "es-419", "es").forEach {
         source {
@@ -19,7 +18,13 @@ keiyoushi {
 
     deeplink {
         host("onisaga.com")
-        path("/manga/..*")
+        host("www.onisaga.com")
+        path("/title/..*")
         path("/read/..*")
+        path("/manga/..*")
     }
+}
+
+dependencies {
+    implementation(project(":lib:i18n"))
 }

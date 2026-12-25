@@ -1,0 +1,20 @@
+import io.github.keiyoushi.gradle.api.ContentWarning
+
+plugins {
+    alias(kei.plugins.extension)
+}
+
+keiyoushi {
+    name = "Lazy Monki Scans"
+    versionCode = 3
+    contentWarning = ContentWarning.MIXED
+
+    source {
+        lang = "en"
+        baseUrl = "https://lazy-monki-scans.netlify.app"
+    }
+
+    deeplink {
+        path("/")
+    }
+}

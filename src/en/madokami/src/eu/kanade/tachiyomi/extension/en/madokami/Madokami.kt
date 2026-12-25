@@ -7,15 +7,15 @@ import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
@@ -24,8 +24,6 @@ import keiyoushi.zip.dataRange
 import keiyoushi.zip.range
 import keiyoushi.zip.readEntry
 import keiyoushi.zip.zipDirectory
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonArray
 import net.greypanther.natsort.CaseInsensitiveSimpleNaturalComparator
 import okhttp3.Credentials
@@ -34,8 +32,10 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.asResponseBody
+import okio.Buffer
 import okio.ForwardingSource
 import okio.buffer
 import org.jsoup.nodes.Document
@@ -75,8 +75,17 @@ abstract class Madokami :
         addInterceptor(::concurrencyInterceptor)
     }
 
-    // The site answers 404 beyond 3 concurrent requests; a permit is held until the body is closed,
-    // since page bodies are still streaming after OkHttp's dispatcher has freed the call
+    // Prevent "Not a local file header" error when resuming a previously started/stopped download in Mihon.
+    // The app's progress wrapper adds a resume Range of its own to image requests with a partial file, reading
+    // the Range from the request the source built. Add the entry's range here so it doesn't replace it
+    protected override fun getImageRequest(page: Page): Request {
+        val request = super.getImageRequest(page)
+        val entry = request.url.zipEntryOrNull() ?: return request
+        return request.newBuilder().range(entry.dataRange).build()
+    }
+
+    // The site answers 404 beyond 3 concurrent requests; a permit is held until the body is closed or fully
+    // read, since page bodies are still streaming after OkHttp's dispatcher has freed the call
     private val requestPermits = Semaphore(3)
 
     private fun concurrencyInterceptor(chain: Interceptor.Chain): Response {
@@ -88,12 +97,27 @@ abstract class Madokami :
             throw e
         }
         val released = AtomicBoolean()
+        fun releasePermit() {
+            if (released.compareAndSet(false, true)) requestPermits.release()
+        }
         val source = object : ForwardingSource(response.body.source()) {
+            override fun read(sink: Buffer, byteCount: Long): Long {
+                val read = try {
+                    super.read(sink, byteCount)
+                } catch (e: Throwable) {
+                    releasePermit()
+                    throw e
+                }
+                // A fully read body is done, whether or not the caller closes it afterwards
+                if (read == -1L) releasePermit()
+                return read
+            }
+
             override fun close() {
                 try {
                     super.close()
                 } finally {
-                    if (released.compareAndSet(false, true)) requestPermits.release()
+                    releasePermit()
                 }
             }
         }
@@ -105,36 +129,31 @@ abstract class Madokami :
     private fun zipRangeInterceptor(chain: Interceptor.Chain): Response {
         val request = chain.request()
         val url = request.url
-        val fragment = url.fragment
+        val entry = url.zipEntryOrNull() ?: return chain.proceed(request)
 
-        if (fragment != null && (url.encodedPath.endsWith(".zip", true) || url.encodedPath.endsWith(".cbz", true))) {
-            val parts = fragment.split("|")
-            if (parts.size == 4) {
-                val entry = keiyoushi.zip.Entry(
-                    name = parts[0],
-                    method = parts[1].toInt(),
-                    compressedSize = parts[2].toLong(),
-                    localHeaderOffset = parts[3].toLong(),
-                )
-                val rangeRequest = request.newBuilder()
-                    .url(url.newBuilder().fragment(null).build())
-                    .range(entry.dataRange)
-                    .build()
+        val rangeRequest = request.newBuilder()
+            .url(url.newBuilder().fragment(null).build())
+            .range(entry.dataRange)
+            .build()
 
-                val response = chain.proceed(rangeRequest)
-                if (!response.isSuccessful) return response
-                val source = readEntry(response.body.source(), entry.compressedSize, entry.method)
+        val response = chain.proceed(rangeRequest)
+        if (!response.isSuccessful) return response
 
-                return response.newBuilder()
-                    .removeHeader("Content-Range")
-                    .removeHeader("Content-Length")
-                    .code(200)
-                    .message("OK")
-                    .body(source.buffer().asResponseBody(getMediaType(entry.name)))
-                    .build()
-            }
+        val source = try {
+            readEntry(response.body.source(), entry.compressedSize, entry.method)
+        } catch (e: Throwable) {
+            // The body holds the concurrency permit, so it has to be closed if the entry can't be read
+            response.close()
+            throw e
         }
-        return chain.proceed(request)
+
+        return response.newBuilder()
+            .removeHeader("Content-Range")
+            .removeHeader("Content-Length")
+            .code(200)
+            .message("OK")
+            .body(source.buffer().asResponseBody(getMediaType(entry.name)))
+            .build()
     }
 
     private fun getAuthCredential(): String {
@@ -168,7 +187,7 @@ abstract class Madokami :
         else -> "image/jpeg"
     }.toMediaType()
 
-    override suspend fun getPopularManga(page: Int): MangasPage = client.get("$baseUrl/recent", Fetch.DOCUMENT).use { response ->
+    override suspend fun getPopularMangaList(page: Int): MangasPage = client.get("$baseUrl/recent", Fetch.DOCUMENT).use { response ->
         val document = response.asJsoup()
         val mangas = document.select("table.mobile-files-table tbody tr td:nth-child(1) a:nth-child(1)").mapNotNull { element ->
             mangaFromElement(element)
@@ -176,7 +195,7 @@ abstract class Madokami :
         MangasPage(mangas, hasNextPage = false)
     }
 
-    override suspend fun getLatestUpdates(page: Int) = throw UnsupportedOperationException()
+    override suspend fun getLatestMangaList(page: Int) = throw UnsupportedOperationException()
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val url = when {
@@ -215,7 +234,7 @@ abstract class Madokami :
         }
 
         return try {
-            fetchMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga
+            getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga()
         } catch (_: Exception) {
             null
         }
@@ -223,7 +242,7 @@ abstract class Madokami :
 
     override val supportsRelatedMangas get() = true
 
-    override suspend fun fetchRelatedMangaList(manga: SManga): List<SManga> {
+    override suspend fun getRelatedMangaList(manga: SManga): List<SManga> {
         val detailsUrl = getMangaDetailsUrl(manga)
         val chaptersUrl = (baseUrl + "/" + manga.url.trimStart('/')).toHttpUrl()
 
@@ -275,19 +294,19 @@ abstract class Madokami :
         }
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
+    ): SMangaUpdate {
         val detailsUrl = getMangaDetailsUrl(manga)
         val chaptersUrl = (baseUrl + "/" + manga.url.trimStart('/')).toHttpUrl()
 
         if (fetchDetails && fetchChapters && detailsUrl == chaptersUrl) {
             client.get(detailsUrl, Fetch.DOCUMENT).use { response ->
                 val document = response.asJsoup()
-                return@coroutineScope SMangaUpdate(
+                return SMangaUpdate(
                     manga = parseMangaDetails(document).apply {
                         this.url = manga.url
                         initialized = true
@@ -297,30 +316,25 @@ abstract class Madokami :
             }
         }
 
-        val detailsDeferred = if (fetchDetails) {
-            async {
-                client.get(detailsUrl, Fetch.DOCUMENT).use { parseMangaDetails(it.asJsoup()) }
-            }
-        } else {
-            null
-        }
-
-        val chaptersDeferred = if (fetchChapters) {
-            async {
-                client.get(chaptersUrl, Fetch.DOCUMENT).use { parseChapterList(it.asJsoup()) }
-            }
-        } else {
-            null
-        }
-
-        val updatedManga = detailsDeferred?.await()?.apply {
-            this.url = manga.url
-            initialized = true
-        } ?: manga
-
-        val updatedChapters = chaptersDeferred?.await() ?: chapters
-
-        SMangaUpdate(updatedManga, updatedChapters)
+        return SMangaUpdate(
+            manga = {
+                if (fetchDetails) {
+                    client.get(detailsUrl, Fetch.DOCUMENT).use { parseMangaDetails(it.asJsoup()) }.apply {
+                        this.url = manga.url
+                        initialized = true
+                    }
+                } else {
+                    manga
+                }
+            },
+            chapters = {
+                if (fetchChapters) {
+                    client.get(chaptersUrl, Fetch.DOCUMENT).use { parseChapterList(it.asJsoup()) }
+                } else {
+                    chapters
+                }
+            },
+        )
     }
 
     private fun getMangaDetailsUrl(manga: SManga): HttpUrl {
@@ -348,9 +362,9 @@ abstract class Madokami :
         author = document.select("a[itemprop=\"author\"]").joinToString { it.text() }
         val genres = document.select("div.genres a[itemprop=\"genre\"]").map { "Genres:${it.text()}" }
         val categories = document.select("div.genres[itemprop=\"keywords\"] a.tag-category").map { "Tags:${it.text()}" }
-        genre = (genres + categories).joinToString()
-        status = if (document.select("span.scanstatus").text() == "Yes") SManga.COMPLETED else SManga.UNKNOWN
-        thumbnail_url = document.select("div.manga-info img[itemprop=\"image\"]").attr("abs:src")
+        this.genres = genres + categories
+        status = if (document.select("span.scanstatus").text() == "Yes") SManga.Status.COMPLETED else SManga.Status.UNKNOWN
+        thumbnailUrl = document.select("div.manga-info img[itemprop=\"image\"]").attr("abs:src")
     }
 
     private fun parseRelatedManga(document: Document, url: String): List<SManga> {
@@ -383,7 +397,7 @@ abstract class Madokami :
 
             if (!isSupportedChapter(fileName, readerLink)) return@mapNotNull null
 
-            val (formattedName, scanlatorName, year) = extractInfo(fileName)
+            val (formattedName, scanlatorNames, year) = extractInfo(fileName)
 
             val isZipOrCbz = fileName.endsWith(".zip", true) || fileName.endsWith(".cbz", true)
 
@@ -394,7 +408,7 @@ abstract class Madokami :
                     "/reader" + readerLink.absUrl("href").substringAfter("/reader")
                 }
                 name = formattedName
-                scanlator = scanlatorName
+                scanlators = scanlatorNames
 
                 val tableDate = parseChapterDate(row.select("td:nth-child(3)").text())
                 val fileDate = if (year != null) {
@@ -407,7 +421,7 @@ abstract class Madokami :
                     0L
                 }
 
-                date_upload = if (preferences.getBoolean(PREF_PREFER_UPLOAD_DATE_KEY, false)) {
+                dateUpload = if (preferences.getBoolean(PREF_PREFER_UPLOAD_DATE_KEY, false)) {
                     if (tableDate != 0L) tableDate else fileDate
                 } else {
                     if (fileDate != 0L) fileDate else tableDate
@@ -423,7 +437,7 @@ abstract class Madokami :
         return isZipOrCbz || (readerLink != null && !isUnsupported)
     }
 
-    private data class ChapterInfo(val name: String, val scanlator: String?, val year: String?)
+    private data class ChapterInfo(val name: String, val scanlators: List<String>, val year: String?)
 
     private fun extractInfo(name: String): ChapterInfo {
         val fileName = name.substringBeforeLast(".").replace("_", " ")
@@ -474,12 +488,11 @@ abstract class Madokami :
             scanlators.add(tag)
         }
 
-        val scanlatorString = scanlators.takeIf { it.isNotEmpty() }?.joinToString(", ")
         val infoString = infoTags.takeIf { it.isNotEmpty() }?.joinToString(" ")
 
         val finalName = if (infoString != null) "$baseName $infoString" else baseName
 
-        return ChapterInfo(finalName, scanlatorString, foundYear)
+        return ChapterInfo(finalName, scanlators, foundYear)
     }
 
     private fun parseChapterDate(dateString: String): Long {
@@ -617,5 +630,22 @@ abstract class Madokami :
         private val YEAR_REGEX = Regex("""\b(19|20)\d{2}\b""")
         private val FIX_REGEX = Regex("""(?i)f\d*""")
         private val METADATA_WORDS_REGEX = Regex("""(?i)\b(?:end|digital|dig|omnibus|edition|pre|magazine|raws?|na|web)\b""")
+    }
+}
+
+/** The zip entry a page's URL fragment describes, or null when the URL isn't a zip page. */
+private fun HttpUrl.zipEntryOrNull(): keiyoushi.zip.Entry? {
+    if (!encodedPath.endsWith(".zip", true) && !encodedPath.endsWith(".cbz", true)) return null
+    val parts = fragment?.split("|") ?: return null
+    if (parts.size != 4) return null
+    return try {
+        keiyoushi.zip.Entry(
+            name = parts[0],
+            method = parts[1].toInt(),
+            compressedSize = parts[2].toLong(),
+            localHeaderOffset = parts[3].toLong(),
+        )
+    } catch (_: NumberFormatException) {
+        null
     }
 }

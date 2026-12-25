@@ -4,18 +4,16 @@ import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
 import okhttp3.Headers
 import okhttp3.HttpUrl
@@ -42,9 +40,9 @@ abstract class EZManhwa :
 
     // ── Browse ───────────────────────────────────────────────────────────────
 
-    override suspend fun getPopularManga(page: Int) = parseSeriesList(client.get("$apiUrl/series?page=$page&perPage=20&sort=popular", Fetch.XHR))
+    override suspend fun getPopularMangaList(page: Int) = parseSeriesList(client.get("$apiUrl/series?page=$page&perPage=20&sort=popular", Fetch.XHR))
 
-    override suspend fun getLatestUpdates(page: Int) = parseSeriesList(client.get("$apiUrl/series?page=$page&perPage=20&sort=latest", Fetch.XHR))
+    override suspend fun getLatestMangaList(page: Int) = parseSeriesList(client.get("$apiUrl/series?page=$page&perPage=20&sort=latest", Fetch.XHR))
 
     private fun parseSeriesList(response: Response): MangasPage {
         val dto = response.parseAs<EZManhwaSeriesListDto>()
@@ -93,19 +91,15 @@ abstract class EZManhwa :
 
     // ── Details ──────────────────────────────────────────────────────────────
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
-        val details = async {
-            if (fetchDetails) client.get("$apiUrl/series/${manga.url}", Fetch.XHR).parseAs<EZManhwaSeriesDto>().toSManga() else manga
-        }
-        val chapterList = async { if (fetchChapters) fetchChapterList(manga.url) else chapters }
-
-        SMangaUpdate(details.await(), chapterList.await())
-    }
+    ): SMangaUpdate = SMangaUpdate(
+        manga = { if (fetchDetails) client.get("$apiUrl/series/${manga.url}", Fetch.XHR).parseAs<EZManhwaSeriesDto>().toSManga() else manga },
+        chapters = { if (fetchChapters) fetchChapterList(manga.url) else chapters },
+    )
 
     // ── Chapters ─────────────────────────────────────────────────────────────
 

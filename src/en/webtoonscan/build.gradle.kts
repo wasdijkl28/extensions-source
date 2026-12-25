@@ -6,13 +6,12 @@ plugins {
 
 keiyoushi {
     name = "WebtoonScan"
-    versionCode = 0
-    contentWarning = ContentWarning.MIXED
-    libVersion = "1.6"
+    versionCode = 1
+    contentWarning = ContentWarning.NSFW
     theme = "madara"
 
     source {
         lang = "en"
-        baseUrl = "https://webtoonscan.com"
+        baseUrl = "https://webtoonscan.org"
     }
 }

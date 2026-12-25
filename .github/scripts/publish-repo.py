@@ -49,7 +49,7 @@ else:
 updated_release_assets = {
     package_name: assets
     for package_name, assets in release_assets.items()
-    if not full_rebuild
+    if package_name.endswith(".batcavecollections")
     and not any(package_name.endswith(f".{module}") for module in to_delete)
 }
 
@@ -59,7 +59,7 @@ updated_release_assets = {
 new_extensions: list[tuple[index_pb2.Extension, Path, Path, bool]] = []
 
 SOURCE_DIR = Path(__file__).resolve().parents[2]
-ICON_FILE = "res/mipmap-xhdpi/ic_launcher.png"
+ICON_FILE = "res/mipmap-xxxhdpi/ic_launcher.png"
 
 
 def get_icon_url(module: str, theme: str | None) -> str:
@@ -159,15 +159,7 @@ for ext, apk, jar, changed in new_extensions:
         ext.resources.jarUrl = old_resources.jarUrl
 
 # Merge with the already-published index, dropping the deleted/rebuilt modules.
-final_extensions = []
-final_extensions.extend(
-    ext
-    for ext in remote_proto.extensionList.extensions
-    if not full_rebuild
-    and not any(ext.packageName.endswith(f".{module}") for module in to_delete)
-)
-final_extensions.extend(ext for ext, _, _, _ in new_extensions)
-final_extensions.sort(key=lambda ext: ext.packageName)
+final_extensions = [ext for ext, _, _, _ in new_extensions]
 
 index = index_pb2.Index(
     name="BatCave Collections",
@@ -177,6 +169,7 @@ index = index_pb2.Index(
         website="https://github.com/wasdijkl28/extensions",
     ),
     extensionList=index_pb2.ExtensionList(extensions=final_extensions),
+    iconUrl="https://keiyoushi.github.io/android-chrome-192x192.png",
 )
 
 with REPO_DIR.joinpath("index.json").open("w", encoding="utf-8") as f:

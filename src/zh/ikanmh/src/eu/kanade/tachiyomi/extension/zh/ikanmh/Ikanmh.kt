@@ -1,15 +1,15 @@
 package eu.kanade.tachiyomi.extension.zh.ikanmh
 
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.tryParseDate
 import kotlinx.serialization.json.JsonElement
@@ -36,7 +36,7 @@ import java.util.Locale
 abstract class Ikanmh : KeiSource() {
     // ---- 热门 ----
 
-    override suspend fun getPopularManga(page: Int): MangasPage = browseBooklist(
+    override suspend fun getPopularMangaList(page: Int): MangasPage = browseBooklist(
         page = page,
         tag = "全部",
         area = "-1",
@@ -45,7 +45,7 @@ abstract class Ikanmh : KeiSource() {
 
     // ---- 最新 ----
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage {
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
         val url = "$baseUrl/update".toHttpUrl().newBuilder()
             .apply { if (page > 1) addQueryParameter("page", page.toString()) }
             .build()
@@ -93,7 +93,7 @@ abstract class Ikanmh : KeiSource() {
 
     // ---- 详情与章节（同一页，只请求一次） ----
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
@@ -105,18 +105,18 @@ abstract class Ikanmh : KeiSource() {
 
     private fun Document.parseDetails(manga: SManga): SManga = manga.apply {
         title = selectFirst("p.detail-main-info-title")?.text() ?: title
-        thumbnail_url = selectFirst(".detail-main-cover img")?.attr("data-original")
+        thumbnailUrl = selectFirst(".detail-main-cover img")?.attr("data-original")
             ?.ifEmpty { null }
         description = selectFirst("p.detail-desc")?.text()
-        genre = select("p.detail-main-info-class a").joinToString { it.text() }
+        genres = select("p.detail-main-info-class a").map { it.text() }
         author = select("p.detail-main-info-author")
             .firstOrNull { it.ownText().startsWith("作者") }
             ?.selectFirst("a")
             ?.text()
         status = when (selectFirst("span.detail-list-title-1")?.text().orEmpty()) {
-            "连载中" -> SManga.ONGOING
-            "已完结" -> SManga.COMPLETED
-            else -> SManga.UNKNOWN
+            "连载中" -> SManga.Status.ONGOING
+            "已完结" -> SManga.Status.COMPLETED
+            else -> SManga.Status.UNKNOWN
         }
     }
 
@@ -132,21 +132,29 @@ abstract class Ikanmh : KeiSource() {
                 SChapter.create().apply {
                     url = element.absUrl("href").toHttpUrl().encodedPath
                     name = element.text()
-                    chapter_number = CHAPTER_NUMBER.find(name)?.groupValues?.get(1)?.toFloatOrNull() ?: 0f
+                    chapterNumber = CHAPTER_NUMBER.find(name)?.groupValues?.get(1)?.toFloatOrNull() ?: 0f
                 }
             }
             .asReversed()
             // 站点无 per-chapter 日期，整书更新日只赋给最新一章
-            .also { it[0].date_upload = updatedDate }
+            .also { it[0].dateUpload = updatedDate }
     }
 
     // ---- URL 搜索（在搜索框粘贴站点链接） ----
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
-        if (url.host != baseUrl.toHttpUrl().host || url.pathSegments.firstOrNull() != "book") return null
-        return client.get(url, Fetch.DOCUMENT).asJsoup().parseDetails(SManga.create()).apply {
-            this.url = url.encodedPath
+        if (url.host.removePrefix("www.") !in DOMAINS) return null
+        val id = url.pathSegments.getOrNull(1)?.takeIf { it.isNotEmpty() } ?: return null
+        val bookPath = when (url.pathSegments[0]) {
+            "book" -> "/book/$id"
+            "chapter" -> client.get("$baseUrl/chapter/$id", Fetch.DOCUMENT).asJsoup()
+                .selectFirst("a.view-fix-bottom-bar-item[href^=/book/]")!!
+                .absUrl("href").toHttpUrl().encodedPath
+            else -> return null
         }
+        val manga = SManga.create().apply { this.url = bookPath }
+        return client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup().parseDetails(manga)
+            .apply { initialized = true }
     }
 
     // ---- 正文 ----
@@ -166,6 +174,7 @@ abstract class Ikanmh : KeiSource() {
     private companion object {
         val DATE_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.ENGLISH)
         val CHAPTER_NUMBER = Regex("""第(\d+)""")
+        val DOMAINS = setOf("ikanmh.xyz", "ikanmh.cc", "jjmhw12.top")
     }
 }
 
@@ -180,7 +189,7 @@ private fun parseMangaListCards(document: Document): List<SManga> = document
         SManga.create().apply {
             url = link.absUrl("href").toHttpUrl().encodedPath
             this.title = title
-            thumbnail_url = item.selectFirst("img[data-original]")?.attr("data-original")
+            thumbnailUrl = item.selectFirst("img[data-original]")?.attr("data-original")
                 ?.ifEmpty { null }
         }
     }
@@ -195,7 +204,7 @@ private fun parseSearchCards(document: Document): List<SManga> = document
         SManga.create().apply {
             url = link.absUrl("href").toHttpUrl().encodedPath
             this.title = title
-            thumbnail_url = item.selectFirst("img.book-list-cover-img")?.attr("data-original")
+            thumbnailUrl = item.selectFirst("img.book-list-cover-img")?.attr("data-original")
                 ?.ifEmpty { null }
         }
     }

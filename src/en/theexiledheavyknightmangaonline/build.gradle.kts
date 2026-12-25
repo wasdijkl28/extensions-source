@@ -6,12 +6,12 @@ plugins {
 
 keiyoushi {
     name = "Read The Exiled Heavy Knight Manga Online"
-    versionCode = 1
+    versionCode = 3
     contentWarning = ContentWarning.SAFE
-    libVersion = "1.6"
+    theme = "solomanga"
 
     source {
         lang = "en"
-        baseUrl = "https://w2.theexiledheavyknight.com"
+        baseUrl = "https://w4.theexiledheavyknight.com"
     }
 }

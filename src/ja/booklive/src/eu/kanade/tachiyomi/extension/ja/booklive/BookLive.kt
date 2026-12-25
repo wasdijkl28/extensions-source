@@ -5,11 +5,6 @@ import androidx.preference.SwitchPreferenceCompat
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.lib.speedbinb.SpeedBinbInterceptor
 import keiyoushi.lib.speedbinb.fetchPages
@@ -17,6 +12,11 @@ import keiyoushi.network.Fetch
 import keiyoushi.network.addCookie
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.boolean
 import keiyoushi.utils.firstInstance
@@ -27,6 +27,7 @@ import keiyoushi.utils.textOrNull
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 
@@ -44,9 +45,9 @@ abstract class BookLive :
         addCookie(listOf("SAFE_SEARCH_LEVEL" to "3", "IS_AGE_CHECKED" to "1"))
     }
 
-    override suspend fun getPopularManga(page: Int): MangasPage = getSearchMangaList(page, "", FilterList(SortFilter().apply { state = 1 }))
+    override suspend fun getPopularMangaList(page: Int): MangasPage = getSearchMangaList(page, "", FilterList(SortFilter().apply { state = 1 }))
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = getSearchMangaList(page, "", FilterList(SortFilter().apply { state = 2 }))
+    override suspend fun getLatestMangaList(page: Int): MangasPage = getSearchMangaList(page, "", FilterList(SortFilter().apply { state = 2 }))
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val searchUrl = "$baseUrl/search/keyword".toHttpUrl().newBuilder().apply {
@@ -68,16 +69,30 @@ abstract class BookLive :
                 val link = it.selectFirst("h3.title_ellipsis a")!!
                 url = link.absUrl("href").toHttpUrl().pathSegments[3]
                 title = link.text()
-                thumbnail_url = it.selectFirst("div.picture img")?.absUrl("src")?.toHttpUrl()?.resolve("X.jpg")?.toString()
+                thumbnailUrl = it.selectFirst("div.picture img")?.absUrl("src")?.toHttpUrl()?.resolve("X.jpg")?.toString()
             }
         }
         val hasNextPage = document.selectFirst(".bl-pager li.page_nav_next:not(.page_stop)") != null
         return MangasPage(mangas, hasNextPage)
     }
 
+    // ブッコミ (sp.handycomic.jp) is a BookLive store with the same title ids and link paths
+    override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
+        if (url.host != baseUrl.toHttpUrl().host && url.host != HANDYCOMIC_HOST) return null
+        val segments = url.pathSegments
+        val titleId = when {
+            segments.first() == "bviewer" -> url.queryParameter("cid")?.substringBefore('_')
+            "title_id" in segments -> segments.getOrNull(segments.indexOf("title_id") + 1)
+            else -> null
+        }
+        if (titleId.isNullOrEmpty()) return null
+
+        return getMangaUpdate(SManga.create().apply { this.url = titleId }, emptyList(), fetchDetails = true, fetchChapters = false).manga()
+    }
+
     override fun getMangaUrl(manga: SManga): String = "$baseUrl/product/index/title_id/${manga.url}"
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
@@ -86,15 +101,16 @@ abstract class BookLive :
         val document = client.get(getMangaUrl(manga), desktopHeaders, Fetch.DOCUMENT).asJsoup()
         val mangaTitle = document.selectFirst("#breadcrumb .book_title")!!.text()
         val details = SManga.create().apply {
+            url = manga.url
             title = mangaTitle
             author = document.select("#product_detail_area dl.author a").joinToString { it.text() }
             description = document.selectFirst("#product_summary .product_description")?.textOrNull()
-            genre = buildList {
-                document.selectFirst("#product_field")?.select("a[href*=/g_ids/]")?.mapTo(this) { it.textOrNull() }
-                document.select("#product_tag_area .tags_list a").mapTo(this) { it.textOrNull() }
-            }.joinToString()
-            status = if (document.select("ul.product_topic li").any { it.textOrNull() == "完結" }) SManga.COMPLETED else SManga.ONGOING
-            thumbnail_url = document.selectFirst("#product_detail_area .product_image img")?.absUrl("src")?.toHttpUrl()?.resolve("X.jpg")?.toString()
+            genres = buildList {
+                document.selectFirst("#product_field")?.select("a[href*=/g_ids/]")?.mapNotNullTo(this) { it.textOrNull() }
+                document.select("#product_tag_area .tags_list a").mapNotNullTo(this) { it.textOrNull() }
+            }
+            status = if (document.select("ul.product_topic li").any { it.textOrNull() == "完結" }) SManga.Status.COMPLETED else SManga.Status.ONGOING
+            thumbnailUrl = document.selectFirst("#product_detail_area .product_image img")?.absUrl("src")?.toHttpUrl()?.resolve("X.jpg")?.toString()
         }
 
         val isNovel = document.selectFirst("#product_detail_area .category-label--l, #product_detail_area .category-label--b") != null ||
@@ -117,7 +133,7 @@ abstract class BookLive :
                     viewer != null -> "🔒 (Preview) "
                     else -> "🔒 "
                 } + volumeTitle.removePrefix(mangaTitle).trim().ifEmpty { volumeTitle }
-                chapter_number = segments[5].toFloat()
+                chapterNumber = segments[5].toFloat()
                 memo = buildJsonObject {
                     val cid = when {
                         viewer != null -> "${viewer.attr("data-title")}_${viewer.attr("data-vol")}"
@@ -128,7 +144,7 @@ abstract class BookLive :
                     put("novel", isNovel)
                 }
             }
-        }.sortedByDescending { it.chapter_number }
+        }.sortedByDescending { it.chapterNumber }
 
         return SMangaUpdate(
             details,
@@ -167,5 +183,6 @@ abstract class BookLive :
 
     companion object {
         private const val HIDE_LOCKED_PREF_KEY = "hide_locked"
+        private const val HANDYCOMIC_HOST = "sp.handycomic.jp"
     }
 }

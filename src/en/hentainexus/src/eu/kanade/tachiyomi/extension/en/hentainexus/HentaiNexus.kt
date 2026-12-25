@@ -6,17 +6,17 @@ import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
-import eu.kanade.tachiyomi.source.model.UpdateStrategy
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.source.model.UpdateStrategy
 import keiyoushi.utils.array
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.firstInstanceOrNull
@@ -51,7 +51,7 @@ abstract class HentaiNexus :
             SManga.create().apply {
                 setUrlWithoutDomain(element.selectFirst("a")!!.absUrl("href"))
                 title = element.selectFirst(".card-header-title")!!.text()
-                thumbnail_url = element.selectFirst(".card-image img")?.absUrl("src")
+                thumbnailUrl = element.selectFirst(".card-image img")?.absUrl("src")
             }
         }
         val isPopularNow = response.request.url.encodedPath == POPULAR_NOW_PATH
@@ -66,10 +66,9 @@ abstract class HentaiNexus :
         val manga = SManga.create().apply {
             title = document.selectFirst("h1.title")!!.text()
 
-            val artists = table.select("td.viewcolumn:contains(Artist) + td a").map { it.ownText() }
-            val authors = table.select("td.viewcolumn:contains(Author) + td a").map { it.ownText() }
-            author = (authors + artists).distinct().joinToString().takeIf { it.isNotEmpty() }
-            artist = null
+            artist = table.select("td.viewcolumn:contains(Artist) + td a").joinToString { it.ownText() }
+            val circle = table.select("td.viewcolumn:contains(Circle) + td a").joinToString { it.ownText() }
+            author = table.select("td.viewcolumn:contains(Author) + td a").joinToString { it.ownText() }.ifEmpty { circle }.ifEmpty { artist }
 
             description = buildString {
                 listOf("Circle", "Event", "Magazine", "Parody", "Publisher", "Pages", "Favorites").forEach { key ->
@@ -86,14 +85,14 @@ abstract class HentaiNexus :
                 }
             }.trim()
 
-            genre = table.select("span.tag a").joinToString {
+            genres = table.select("span.tag a").map {
                 it.text().replace(tagCountRegex, "")
-            }.takeIf { it.isNotEmpty() }
+            }
 
-            update_strategy = UpdateStrategy.ONLY_FETCH_ONCE
-            status = SManga.COMPLETED
+            updateStrategy = UpdateStrategy.ONLY_FETCH_ONCE
+            status = SManga.Status.COMPLETED
 
-            thumbnail_url = document.selectFirst("figure.image img")?.attr("src")
+            thumbnailUrl = document.selectFirst("figure.image img")?.attr("src")
         }
 
         val dateUploadStr = table.selectFirst("td.viewcolumn:contains(Published) + td")?.text()
@@ -104,7 +103,7 @@ abstract class HentaiNexus :
             SChapter.create().apply {
                 url = "/read/$id"
                 name = "Chapter"
-                date_upload =
+                dateUpload =
                     runCatching {
                         LocalDate.parse(dateUploadStr, dateFormat).atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli()
                     }.getOrDefault(0L)
@@ -114,9 +113,9 @@ abstract class HentaiNexus :
         return SMangaUpdate(manga, chapters)
     }
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = parseResponse(client.get(baseUrl + (if (page > 1) "/page/$page" else ""), Fetch.DOCUMENT))
+    override suspend fun getLatestMangaList(page: Int): MangasPage = parseResponse(client.get(baseUrl + (if (page > 1) "/page/$page" else ""), Fetch.DOCUMENT))
 
-    override suspend fun getPopularManga(page: Int): MangasPage = if (page > 1) {
+    override suspend fun getPopularMangaList(page: Int): MangasPage = if (page > 1) {
         getSearchMangaList(page - 1, "sort:popular", getFilterList())
     } else {
         parseResponse(client.get(baseUrl + POPULAR_NOW_PATH, Fetch.DOCUMENT))
@@ -128,7 +127,7 @@ abstract class HentaiNexus :
             listOf(
                 parseMangaResponse(
                     client.get("$baseUrl/view/$id", Fetch.DOCUMENT),
-                ).manga.apply { url = "/view/$id" },
+                ).manga().apply { url = "/view/$id" },
             ),
             false,
         )
@@ -148,10 +147,10 @@ abstract class HentaiNexus :
             ?: throw Exception("Unsupported url")
         return parseMangaResponse(
             client.get("$baseUrl/view/$id", Fetch.DOCUMENT),
-        ).manga.apply { this.url = "/view/$id" }
+        ).manga().apply { this.url = "/view/$id" }
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
@@ -206,7 +205,6 @@ abstract class HentaiNexus :
             """
             Separate items with commas (,)
             Prepend with dash (-) to exclude
-            For items with multiple words, surround them with double quotes (")
             """.trimIndent(),
         ),
         TagFilter(),

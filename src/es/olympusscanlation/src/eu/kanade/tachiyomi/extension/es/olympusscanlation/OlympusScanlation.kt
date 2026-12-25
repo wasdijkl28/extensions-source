@@ -2,24 +2,25 @@ package eu.kanade.tachiyomi.extension.es.olympusscanlation
 
 import android.content.SharedPreferences
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.asJsoup
+import keiyoushi.utils.firstInstance
 import keiyoushi.utils.getPreferences
 import keiyoushi.utils.parseAs
+import keiyoushi.utils.toJsonElement
 import keiyoushi.utils.toJsonString
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -64,7 +65,7 @@ abstract class OlympusScanlation : KeiSource() {
         preferences.slugMap += newSlugMap
     }
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
         fetchSeriesList()
         val result = client.get("$baseUrl/api/rankings?page=$page&period=total_ranking", Fetch.XHR).parseAs<RankingDto>()
         val slugMap = preferences.slugMap.toMutableMap()
@@ -72,20 +73,20 @@ abstract class OlympusScanlation : KeiSource() {
             .filter { it.type == "comic" }
             .map {
                 slugMap[it.id] = it.slug
-                it.toSManga()
+                it.toSManga(baseUrl)
             }
         preferences.slugMap = slugMap
         return MangasPage(mangaList, hasNextPage = result.hasNextPage())
     }
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage {
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
         fetchSeriesList()
         val result = client.get("$baseUrl/api/new-chapters?page=$page", Fetch.XHR).parseAs<NewChaptersDto>()
         val slugMap = preferences.slugMap.toMutableMap()
         val mangaList = result.data.filter { it.type == "comic" }
             .map {
                 slugMap[it.id] = it.slug
-                it.toSManga()
+                it.toSManga(baseUrl)
             }
         preferences.slugMap = slugMap
         return MangasPage(mangaList, result.hasNextPage())
@@ -93,10 +94,28 @@ abstract class OlympusScanlation : KeiSource() {
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         fetchSeriesList()
-        val filteredList = seriesList.filter { it.name.contains(query, ignoreCase = true) }
-        val paginatedList = filteredList.drop((page - 1) * 20).take(20)
-        val hasNextPage = page * 20 < filteredList.size
-        return MangasPage(paginatedList.map { it.toSManga() }, hasNextPage)
+
+        if (query.isNotEmpty()) {
+            val filteredList = seriesList.filter {
+                it.name.contains(query, ignoreCase = true)
+            }
+            val paginatedList = filteredList.drop((page - 1) * 20).take(20)
+            val hasNextPage = page * 20 < filteredList.size
+            return MangasPage(paginatedList.map { it.toSManga(baseUrl) }, hasNextPage)
+        }
+
+        val statusId = filters.firstInstance<StatusFilter>().id
+        val genreId = filters.firstInstance<GenreFilter>().id
+
+        val series = client.get(
+            "$baseUrl/api/series?page=$page&type=comic".toHttpUrl().newBuilder().apply {
+                genreId?.let { addQueryParameter("genres", it.toString()) }
+                statusId?.let { addQueryParameter("status", it.toString()) }
+            }.build(),
+            Fetch.XHR,
+        ).parseAs<PayloadSeriesDto>().data.series
+
+        return MangasPage(series.data.map { it.toSManga(baseUrl) }, series.hasNextPage())
     }
 
     override fun getMangaUrl(manga: SManga): String {
@@ -110,10 +129,10 @@ abstract class OlympusScanlation : KeiSource() {
         val slug = series.removePrefix("comic-").takeIf(String::isNotBlank) ?: return null
         val manga = client.get("$baseUrl/api/series/$slug?type=comic", Fetch.XHR).parseAs<MangaDetailDto>().data
         preferences.slugMap += manga.id to manga.slug
-        return manga.toSMangaDetails()
+        return manga.toSMangaDetails(baseUrl).apply { initialized = true }
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
@@ -123,20 +142,19 @@ abstract class OlympusScanlation : KeiSource() {
         val mangaId = manga.url
         val slug = preferences.slugMap[mangaId.toInt()]!!
 
-        return coroutineScope {
-            val details = async {
+        return SMangaUpdate(
+            manga = {
                 if (fetchDetails) {
                     client.get("$baseUrl/api/series/$slug?type=comic", Fetch.XHR)
-                        .parseAs<MangaDetailDto>().data.toSMangaDetails()
+                        .parseAs<MangaDetailDto>().data.toSMangaDetails(baseUrl)
                 } else {
                     manga
                 }
-            }
-            val chapterList = async {
+            },
+            chapters = {
                 if (fetchChapters) fetchChapterList(slug, mangaId) else chapters
-            }
-            SMangaUpdate(details.await(), chapterList.await())
-        }
+            },
+        )
     }
 
     private suspend fun fetchChapterList(mangaSlug: String, mangaId: String): List<SChapter> {
@@ -164,6 +182,20 @@ abstract class OlympusScanlation : KeiSource() {
     override suspend fun getPageList(chapter: SChapter): List<Page> = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
         .select("main.strip div.panel > img")
         .mapIndexed { index, img -> Page(index, imageUrl = img.absUrl("src")) }
+
+    override val supportsFilterFetching = true
+
+    override suspend fun fetchFilterData() = client.get("$baseUrl/api/genres-statuses", Fetch.XHR)
+        .parseAs<GenresStatusesDto>()
+        .toJsonElement()
+
+    override fun getFilterList(data: JsonElement?) = FilterList(
+        buildList {
+            val filters = data?.parseAs<GenresStatusesDto>() ?: return@buildList
+            if (filters.statuses.isNotEmpty()) add(StatusFilter(filters.statuses.map { it.name to it.id }))
+            if (filters.genres.isNotEmpty()) add(GenreFilter(filters.genres.map { it.name to it.id }))
+        },
+    )
 
     private var slugMapCache: Map<Int, String>? = null
     private var SharedPreferences.slugMap: Map<Int, String>

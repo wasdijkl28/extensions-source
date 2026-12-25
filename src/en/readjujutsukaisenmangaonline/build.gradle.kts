@@ -8,11 +8,10 @@ keiyoushi {
     name = "Read Jujutsu Kaisen Manga Online"
     versionCode = 0
     contentWarning = ContentWarning.SAFE
-    libVersion = "1.6"
     theme = "mangacatalog"
 
     source {
         lang = "en"
-        baseUrl = "https://ww6.readjujutsukaisen.com"
+        baseUrl = "https://ww7.readjujutsukaisen.com"
     }
 }

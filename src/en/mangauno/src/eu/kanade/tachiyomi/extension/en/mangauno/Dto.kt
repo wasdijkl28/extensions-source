@@ -1,8 +1,9 @@
 package eu.kanade.tachiyomi.extension.en.mangauno
 
 import eu.kanade.tachiyomi.extension.en.mangauno.Mangauno.Companion.IMG_API_URL
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.utils.MarkdownDescription
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.tryParse
 import kotlinx.serialization.SerialName
@@ -32,7 +33,7 @@ class MangaDto(
         } else {
             this@MangaDto.japaneseTitle?.ifEmpty { null } ?: this@MangaDto.title
         }
-        thumbnail_url = cover?.let { "$IMG_API_URL$it" }
+        thumbnailUrl = cover?.let { "$IMG_API_URL$it" }
     }
 }
 
@@ -58,6 +59,10 @@ class MangaDetailsDto(
     private val genres: String?,
     private val tags: String?,
     private val status: String?,
+    private val type: String?,
+    @SerialName("anilist_id") private val anilistId: Long?,
+    @SerialName("mal_id") private val malId: Long?,
+    @SerialName("mangadex_id") private val mangadexId: String?,
 ) {
     fun toSManga(useEnglish: Boolean) = SManga.create().apply {
         url = slug
@@ -66,21 +71,32 @@ class MangaDetailsDto(
         } else {
             this@MangaDetailsDto.japaneseTitle?.ifEmpty { null } ?: this@MangaDetailsDto.title
         }
-        thumbnail_url = cover?.let { "$IMG_API_URL$it" }
-        description = synopsis
+        thumbnailUrl = cover?.let { "$IMG_API_URL$it" }
+        description = MarkdownDescription.Builder()
+            .description(synopsis)
+            .altTitles(listOfNotNull(this@MangaDetailsDto.title, englishTitle, japaneseTitle).filter { it != this.title })
+            .links(
+                listOf(
+                    "AniList" to anilistId?.let { "https://anilist.co/manga/$it" },
+                    "MyAnimeList" to malId?.let { "https://myanimelist.net/manga/$it" },
+                    "MangaDex" to mangadexId?.let { "https://mangadex.org/title/$it" },
+                ),
+            )
+            .build()
         author = this@MangaDetailsDto.author?.replace(" & ", ", ")
         artist = this@MangaDetailsDto.artist?.replace(" & ", ", ")
 
-        val parsedGenres = genres?.parseAs<List<String>>() ?: emptyList()
+        val parsedGenres = this@MangaDetailsDto.genres?.parseAs<List<String>>() ?: emptyList()
         val parsedTags = tags?.parseAs<List<String>>() ?: emptyList()
-        genre = (parsedGenres + parsedTags).filter { it.isNotEmpty() }.joinToString()
+        val typeName = type?.replaceFirstChar { it.uppercase() }
+        genres = (listOfNotNull(typeName) + parsedGenres + parsedTags).filter { it.isNotEmpty() }
 
         this.status = when (this@MangaDetailsDto.status?.lowercase()) {
-            "ongoing" -> SManga.ONGOING
-            "completed" -> SManga.COMPLETED
-            "hiatus" -> SManga.ON_HIATUS
-            "cancelled" -> SManga.CANCELLED
-            else -> SManga.UNKNOWN
+            "ongoing" -> SManga.Status.ONGOING
+            "completed" -> SManga.Status.COMPLETED
+            "hiatus" -> SManga.Status.ON_HIATUS
+            "cancelled" -> SManga.Status.CANCELLED
+            else -> SManga.Status.UNKNOWN
         }
     }
 }
@@ -92,27 +108,33 @@ class ChapterDto(
     private val volume: Int?,
     private val title: String?,
     private val source: String?,
+    @SerialName("source_group_name") private val sourceGroupName: String?,
     @SerialName("published_at") private val publishedAt: String?,
 ) {
     fun toSChapter(mangaSlug: String) = SChapter.create().apply {
         url = "$mangaSlug/$id"
 
-        val chStr = chapterNumber?.toFloatOrNull()?.toString()?.removeSuffix(".0")?.let { "Ch. $it" }
-        val volStr = volume?.let { "Vol. $it" }
-        val unescapedTitle = title?.let { Parser.unescapeEntities(it, true) }
+        val chStr = this@ChapterDto.chapterNumber?.toFloatOrNull()?.toString()?.removeSuffix(".0")?.let { "Ch. $it" }
+        val volStr = this@ChapterDto.volume?.let { "Vol. $it" }
+        val unescapedTitle = title?.let { Parser.unescapeEntities(it, true).trim() }
 
         val parts = listOfNotNull(chStr, volStr, unescapedTitle).filter { it.isNotEmpty() }
         name = parts.joinToString(" — ")
         if (name.isEmpty()) name = "Chapter"
 
-        scanlator = source
-        date_upload = Instant.tryParse(publishedAt)
+        scanlators = listOfNotNull(sourceGroupName ?: source)
+        dateUpload = Instant.tryParse(publishedAt)
     }
 }
 
 @Serializable
 class PageListResponse(
-    val pages: List<String>,
+    val chapter: PageListChapterDto,
+)
+
+@Serializable
+class PageListChapterDto(
+    @SerialName("page_count") val pageCount: Int,
 )
 
 @Serializable

@@ -1,12 +1,13 @@
 package eu.kanade.tachiyomi.extension.en.alphamanga
 
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
 import keiyoushi.utils.tryParseDateTime
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
@@ -25,7 +26,7 @@ class MangaData(
     fun toSManga() = SManga.create().apply {
         url = mangaSeleId.toString()
         title = this@MangaData.title
-        thumbnail_url = bannerImageUrl
+        thumbnailUrl = bannerImageUrl
     }
 }
 
@@ -51,12 +52,12 @@ class Episode(
         val lock = if (isLocked) "🔒 " else ""
         url = episodeNo.toString()
         name = lock + title
-        chapter_number = storyNo?.toFloat() ?: -1f
-        date_upload = dateFormat.tryParseDateTime(updateDate)
+        chapterNumber = storyNo?.toFloat() ?: -1f
+        dateUpload = dateFormat.tryParseDateTime(updateDate)
         memo = buildJsonObject {
             put("titleId", titleId)
         }
     }
 }
 
-private val dateFormat = DateTimeFormatter.ofPattern("MMM d, yyyy HH:mm", Locale.ENGLISH)
+private val dateFormat = DateTimeFormatter.ofPattern("MMM d, yyyy HH:mm", Locale.ENGLISH).withZone(ZoneId.of("Asia/Tokyo"))

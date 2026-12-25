@@ -6,15 +6,12 @@ plugins {
 
 keiyoushi {
     name = "ToonLivre"
-    versionCode = 90
-    contentWarning = ContentWarning.SAFE
-    libVersion = "1.6"
+    versionCode = 93
+    contentWarning = ContentWarning.MIXED
 
     source {
-        name = "ToonLivre"
         baseUrl = "https://toonlivre.net"
         lang = "pt-BR"
         id = 2834885536325274328L
-        versionId = 2
     }
 }

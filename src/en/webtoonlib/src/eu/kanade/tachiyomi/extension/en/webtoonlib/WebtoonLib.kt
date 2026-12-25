@@ -5,17 +5,17 @@ import androidx.preference.SwitchPreferenceCompat
 import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.getTurnstileToken
@@ -23,6 +23,8 @@ import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonElement
 import keiyoushi.utils.toJsonRequestBody
 import keiyoushi.utils.toJsonString
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -33,6 +35,8 @@ abstract class WebtoonLib :
     KeiSource(),
     ConfigurableSource {
     private val preferences by getPreferencesLazy()
+
+    private val readerAccessMutex = Mutex()
 
     private val hideAdult get() = preferences.getBoolean(PREF_HIDE_ADULT, false)
 
@@ -45,9 +49,9 @@ abstract class WebtoonLib :
         rateLimit(2) { it.host == API_HOST }
     }
 
-    override suspend fun getPopularManga(page: Int): MangasPage = fetchSeries(browseUrl(page, "popularityAll"))
+    override suspend fun getPopularMangaList(page: Int): MangasPage = fetchSeries(browseUrl(page, "popularityAll"))
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = fetchSeries(browseUrl(page, "latestChapter"))
+    override suspend fun getLatestMangaList(page: Int): MangasPage = fetchSeries(browseUrl(page, "latestChapter"))
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val url = seriesUrl(page, "popularityAll").newBuilder().apply {
@@ -66,7 +70,7 @@ abstract class WebtoonLib :
 
     override fun getMangaUrl(manga: SManga): String = "$baseUrl/series/${manga.url}"
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
@@ -79,7 +83,7 @@ abstract class WebtoonLib :
         )
     }
 
-    override suspend fun fetchRelatedMangaList(manga: SManga): List<SManga> {
+    override suspend fun getRelatedMangaList(manga: SManga): List<SManga> {
         val url = API_URL.toHttpUrl().newBuilder()
             .addPathSegments("webtoons/slug")
             .addPathSegment(manga.url)
@@ -102,7 +106,12 @@ abstract class WebtoonLib :
             .addPathSegments(chapter.url)
             .addQueryParameter("languageCode", "en")
             .build()
-        val reader = client.get(url, Fetch.XHR).parseAs<Reader>()
+        var reader = client.get(url, Fetch.XHR).parseAs<Reader>()
+        if (reader.needsAccess) {
+            openReader()
+            reader = client.get(url, Fetch.XHR).parseAs<Reader>()
+            check(!reader.needsAccess) { "Open a chapter in WebView to pass the site's check" }
+        }
         if (reader.chapterType != "SOFTSUB") {
             return reader.pages.mapIndexed { index, image -> Page(index, imageUrl = image) }
         }
@@ -183,11 +192,19 @@ abstract class WebtoonLib :
         searchCatalogue(url)
     }
 
+    // Session-wide grant, set as a cookie by the POST reply
+    private suspend fun openReader() = readerAccessMutex.withLock {
+        val access = client.get("$API_URL/reader-content/access", Fetch.XHR).parseAs<ReaderAccess>()
+        if (!access.enabled || access.verified) return@withLock
+        val token = getTurnstileToken(baseUrl, access.siteKey!!, action = "reader-content")
+        client.post("$API_URL/reader-content/access", Fetch.XHR, body = TurnstileVerification(token).toJsonRequestBody()).close()
+    }
+
     private suspend fun openSearch() {
         val access = client.get("$API_URL/search/access", Fetch.XHR).parseAs<SearchAccess>()
         if (access.challengeRequired) {
             val token = getTurnstileToken(baseUrl, access.siteKey, action = "reader-search")
-            client.post("$API_URL/search/access/verify", Fetch.XHR, body = SearchVerification(token).toJsonRequestBody()).close()
+            client.post("$API_URL/search/access/verify", Fetch.XHR, body = TurnstileVerification(token).toJsonRequestBody()).close()
         }
     }
 

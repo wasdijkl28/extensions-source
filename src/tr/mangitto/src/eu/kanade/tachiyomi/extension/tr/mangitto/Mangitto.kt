@@ -1,21 +1,19 @@
 package eu.kanade.tachiyomi.extension.tr.mangitto
 
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getString
 import keiyoushi.utils.parseAs
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -30,14 +28,14 @@ abstract class Mangitto : KeiSource() {
         rateLimit(2)
     }
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
         val skip = (page - 1) * PAGE_SIZE
         val data = client.get("$apiUrl/populer?skip=$skip&take=$PAGE_SIZE", Fetch.XHR).parseAs<MangttoPopularData>()
 
         return MangasPage(data.mangas.map { it.toSManga() }, skip + data.mangas.size < data.total)
     }
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage {
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
         val skip = (page - 1) * PAGE_SIZE
         val data = client.get("$apiUrl/latest?skip=$skip&take=$PAGE_SIZE", Fetch.XHR).parseAs<MangttoLatestData>()
 
@@ -109,21 +107,15 @@ abstract class Mangitto : KeiSource() {
 
     override fun getChapterUrl(chapter: SChapter): String = "$baseUrl/manga/${chapter.memo.getString("mangaSlug")}/${chapter.url}"
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
-        val details = async {
-            if (fetchDetails) client.get("$apiUrl/${manga.url}", Fetch.XHR).parseAs<MangttoDetailData>().toSManga() else manga
-        }
-        val chapterList = async {
-            if (fetchChapters) fetchAllChapters(manga.url) else chapters
-        }
-
-        SMangaUpdate(details.await(), chapterList.await())
-    }
+    ): SMangaUpdate = SMangaUpdate(
+        manga = { if (fetchDetails) client.get("$apiUrl/${manga.url}", Fetch.XHR).parseAs<MangttoDetailData>().toSManga() else manga },
+        chapters = { if (fetchChapters) fetchAllChapters(manga.url) else chapters },
+    )
 
     private suspend fun fetchAllChapters(slug: String): List<SChapter> {
         val allChapters = mutableListOf<SChapter>()

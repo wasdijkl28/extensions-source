@@ -8,7 +8,6 @@ keiyoushi {
     name = "MangaChan"
     versionCode = 0
     contentWarning = ContentWarning.MIXED
-    libVersion = "1.6"
     theme = "multichan"
 
     source {
@@ -17,5 +16,11 @@ keiyoushi {
         }
         lang = "ru"
         id = 7L
+    }
+
+    deeplink {
+        host("manga-chan.me")
+        host("*.manga-chan.me")
+        path("/manga/..*\\.html")
     }
 }

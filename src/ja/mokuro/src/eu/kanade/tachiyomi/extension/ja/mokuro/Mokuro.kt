@@ -5,15 +5,15 @@ import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonString
@@ -56,7 +56,7 @@ abstract class Mokuro :
     // Popular
     // ===============================
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
         val catalog = getCatalog()
         val pref = titleLang
         val covers = getCoverIndex()
@@ -67,7 +67,7 @@ abstract class Mokuro :
     // Latest
     // ===============================
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage {
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
         val catalog = getCatalog()
         val pref = titleLang
         val covers = getCoverIndex()
@@ -168,34 +168,35 @@ abstract class Mokuro :
     // Details & Chapters
     // ===============================
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate {
-        val updatedManga = if (fetchDetails) {
-            val catalog = getCatalog()
-            val catalogEntry = catalog.series.find { it.seriesTitle == manga.url }
-                ?: throw Exception("Series not found")
-            val cover = resolveCoverUrl(manga.url)
+    ): SMangaUpdate = SMangaUpdate(
+        manga = {
+            if (fetchDetails) {
+                val catalog = getCatalog()
+                val catalogEntry = catalog.series.find { it.seriesTitle == manga.url }
+                    ?: throw Exception("Series not found")
+                val cover = resolveCoverUrl(manga.url)
 
-            manga.apply {
-                catalogEntry.fillDetails(this, titleLang, cover)
+                manga.apply {
+                    catalogEntry.fillDetails(this, titleLang, cover)
+                }
+            } else {
+                manga
             }
-        } else {
-            manga
-        }
-
-        val chapterList = if (fetchChapters) {
-            val detail = getSeriesDetail(manga.url)
-            detail.volumes.asReversed().map { it.toSChapter(detail.seriesTitle) }
-        } else {
-            chapters
-        }
-
-        return SMangaUpdate(updatedManga, chapterList)
-    }
+        },
+        chapters = {
+            if (fetchChapters) {
+                val detail = getSeriesDetail(manga.url)
+                detail.volumes.asReversed().map { it.toSChapter(detail.seriesTitle) }
+            } else {
+                chapters
+            }
+        },
+    )
 
     override fun getMangaUrl(manga: SManga): String {
         val encoded = URLEncoder.encode(manga.url, "UTF-8").replace("+", "%20")

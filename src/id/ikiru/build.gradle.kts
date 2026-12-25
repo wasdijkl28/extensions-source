@@ -7,13 +7,19 @@ plugins {
 keiyoushi {
     name = "Ikiru"
     pkgName = "id.mangatale"
-    versionCode = 63
-    contentWarning = ContentWarning.SAFE
-    libVersion = "1.6"
+    versionCode = 67
+    contentWarning = ContentWarning.MIXED
 
     source {
         lang = "id"
-        baseUrl = "https://09.ikiru.wtf"
+        baseUrl {
+            custom("https://v1.ikiru.ws")
+        }
         versionId = 2
+    }
+
+    deeplink {
+        path("/series/..*")
+        path("/manga/..*")
     }
 }

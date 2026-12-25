@@ -1,15 +1,15 @@
 package eu.kanade.tachiyomi.extension.all.rawkumame
 
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.extractNextJs
 import keiyoushi.utils.firstInstanceOrNull
@@ -25,9 +25,9 @@ abstract class RawkumaMe : KeiSource() {
 
     override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = addInterceptor(TextOverlayInterceptor { baseUrl })
 
-    override suspend fun getPopularManga(page: Int): MangasPage = browse(page, "popular")
+    override suspend fun getPopularMangaList(page: Int): MangasPage = browse(page, "popular")
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = browse(page, "date")
+    override suspend fun getLatestMangaList(page: Int): MangasPage = browse(page, "date")
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val order = filters.firstInstanceOrNull<OrderFilter>()?.toUriPart() ?: "popular"
@@ -53,20 +53,20 @@ abstract class RawkumaMe : KeiSource() {
             .apply(params)
             .build()
         val document = client.get(url, Fetch.DOCUMENT).asJsoup()
-        val mangas = document.extractNextJs<List<SeriesDto>>().orEmpty().map { it.toSManga(baseUrl) }
+        val mangas = document.extractNextJs<List<SeriesCardDto>>().orEmpty().map { it.toSManga(baseUrl) }
         return MangasPage(mangas, document.selectFirst("a[rel=next]") != null)
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
-        if (url.host != baseUrl.toHttpUrl().host) return null
+        if (url.host !in DOMAINS) return null
         val index = url.pathSegments.indexOf("manga")
         if (index == -1) return null
         val slug = url.pathSegments.getOrNull(index + 1)?.takeIf { it.isNotEmpty() } ?: return null
         val manga = SManga.create().apply { this.url = slug }
-        return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga
+        return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga()
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
@@ -90,8 +90,8 @@ abstract class RawkumaMe : KeiSource() {
     private val siteUrl get() = if (lang == "es") "$baseUrl/es" else baseUrl
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        // images are cleaned scans, the translated text for every language is an svg string in the chapter's rsc payload
-        val reader = client.get("$baseUrl/manga/${chapter.url}", Fetch.DOCUMENT).asJsoup().extractNextJs<ReaderChapterDto>()
+        // images are cleaned scans, the chapter's rsc payload carries the source language's text as an svg string
+        val reader = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup().extractNextJs<ReaderChapterDto>()
             ?: return emptyList()
         return reader.pages.mapIndexed { index, page ->
             val svg = page.text[lang]
@@ -110,4 +110,8 @@ abstract class RawkumaMe : KeiSource() {
         TypeFilter(),
         GenreFilter(),
     )
+
+    companion object {
+        private val DOMAINS = setOf("mangamachina.com", "rawkuma.me")
+    }
 }

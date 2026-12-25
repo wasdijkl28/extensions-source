@@ -6,21 +6,19 @@ import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.UnmeteredSource
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.post
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.graphQLBody
 import keiyoushi.utils.parseGraphQLAs
 import keiyoushi.utils.tryParse
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import okhttp3.Headers
 import okhttp3.Request
 import kotlin.time.Instant
@@ -46,11 +44,11 @@ abstract class StashApp :
 
     // ============================== Popular ==============================
 
-    override suspend fun getPopularManga(page: Int): MangasPage = getMangaBrief(page, null, "rating", SortDirectionEnum.DESC)
+    override suspend fun getPopularMangaList(page: Int): MangasPage = getMangaBrief(page, null, "rating", SortDirectionEnum.DESC)
 
     // ============================== Latest ===============================
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = getMangaBrief(page, null, "updated_at", SortDirectionEnum.DESC)
+    override suspend fun getLatestMangaList(page: Int): MangasPage = getMangaBrief(page, null, "updated_at", SortDirectionEnum.DESC)
 
     // ============================== Search ===============================
 
@@ -59,40 +57,32 @@ abstract class StashApp :
 
     // ============================== Details ==============================
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
+    ): SMangaUpdate {
         val id = urlLast(manga.url)
 
-        val details = if (fetchDetails) {
-            async {
-                client.post(
-                    url = "$baseUrl/graphql",
-                    headers = graphQlHeaders,
-                    fetch = Fetch.XHR,
-                    body = graphQLBody(
-                        operationName = "MangaDetails",
-                        query = MANGA_DETAILS_QUERY,
-                        variables = MangaDetailsVariables(id = id),
-                    ),
-                ).parseGraphQLAs<MangaDetailsData>().findGallery.toMangaDetails(baseUrl)!!
-            }
-        } else {
-            null
-        }
-
-        val chapterList = if (fetchChapters) {
-            async { getChapterList(id) }
-        } else {
-            null
-        }
-
-        SMangaUpdate(
-            manga = details?.await() ?: manga,
-            chapters = chapterList?.await() ?: chapters,
+        return SMangaUpdate(
+            manga = {
+                if (fetchDetails) {
+                    client.post(
+                        url = "$baseUrl/graphql",
+                        headers = graphQlHeaders,
+                        fetch = Fetch.XHR,
+                        body = graphQLBody(
+                            operationName = "MangaDetails",
+                            query = MANGA_DETAILS_QUERY,
+                            variables = MangaDetailsVariables(id = id),
+                        ),
+                    ).parseGraphQLAs<MangaDetailsData>().findGallery.toMangaDetails(baseUrl)!!
+                } else {
+                    manga
+                }
+            },
+            chapters = { if (fetchChapters) getChapterList(id) else chapters },
         )
     }
 
@@ -116,9 +106,9 @@ abstract class StashApp :
             SChapter.create().apply {
                 url = toAbsoluteUrl(baseUrl, "/galleries/$galleryId")
                 name = "Chapter"
-                date_upload = Instant.tryParse(gallery.createdAt)
-                chapter_number = 1f
-                scanlator = gallery.photographer?.takeIf(String::isNotBlank)
+                dateUpload = Instant.tryParse(gallery.createdAt)
+                chapterNumber = 1f
+                scanlators = listOfNotNull(gallery.photographer?.takeIf(String::isNotBlank))
             },
         )
     }

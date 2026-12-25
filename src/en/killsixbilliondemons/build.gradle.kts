@@ -6,9 +6,8 @@ plugins {
 
 keiyoushi {
     name = "Kill Six Billion Demons"
-    versionCode = 2
+    versionCode = 4
     contentWarning = ContentWarning.SAFE
-    libVersion = "1.6"
 
     source {
         name = "KillSixBillionDemons"

@@ -6,12 +6,6 @@ import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
-import eu.kanade.tachiyomi.source.model.UpdateStrategy
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.fetch
@@ -20,6 +14,13 @@ import keiyoushi.network.head
 import keiyoushi.network.post
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.source.model.UpdateStrategy
+import keiyoushi.utils.MarkdownDescription
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.firstInstance
 import keiyoushi.utils.getArrayOrNull
@@ -53,7 +54,7 @@ abstract class Dynasty :
         .addInterceptor(::fetchCoverUrlInterceptor)
         .rateLimit(1) { it.fragment != COVER_URL_FRAGMENT }
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
         val document = client.get(baseUrl, Fetch.DOCUMENT).asJsoup()
 
         val entries = document
@@ -74,9 +75,13 @@ abstract class Dynasty :
         return MangasPage(entries.map(MangaEntry::toSManga), hasNextPage = false)
     }
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage {
-        val data = client.get("$baseUrl/$CHAPTERS_DIR/added.json?page=${page - 1}", Fetch.XHR)
-            .parseAs<BrowseResponse>()
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
+        val url = baseUrl.toHttpUrl().newBuilder().apply {
+            addPathSegment(CHAPTERS_DIR)
+            addPathSegment("added.json")
+            addQueryParameter("page", page.toString())
+        }.build()
+        val data = client.get(url, Fetch.XHR).parseAs<BrowseResponse>()
 
         val entries = LinkedHashSet<MangaEntry>()
 
@@ -141,7 +146,8 @@ abstract class Dynasty :
                 ?: throw Exception("Unknown Pairing: $pairing")
         }
 
-        val url = "$baseUrl/search".toHttpUrl().newBuilder().apply {
+        val url = baseUrl.toHttpUrl().newBuilder().apply {
+            addPathSegment("search")
             addQueryParameter("q", query.trim())
             filters.firstInstance<SortFilter>().also {
                 if (it.sort == SMART_SORT) {
@@ -267,7 +273,10 @@ abstract class Dynasty :
     }
 
     private suspend fun fetchTagId(query: String, type: String): Int? {
-        val url = "$baseUrl/tags/suggest"
+        val url = baseUrl.toHttpUrl().newBuilder()
+            .addPathSegment("tags")
+            .addPathSegment("suggest")
+            .build()
         val body = FormBody.Builder()
             .add("query", query)
             .build()
@@ -280,13 +289,13 @@ abstract class Dynasty :
         }?.id
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val mangaPath = "$baseUrl${manga.url}".toHttpUrl().pathSegments
+        val mangaPath = getMangaUrl(manga).toHttpUrl().pathSegments
 
         assert(
             mangaPath.size == 2 &&
@@ -377,55 +386,44 @@ abstract class Dynasty :
                 authors.joinToString { it.first }
             }
             artist = author
-            description = buildString {
-                val prefChapterFetchLimit = preferences.chapterFetchLimit
-                if (prefChapterFetchLimit < data.totalPages) {
-                    append("IMPORTANT: Only first $prefChapterFetchLimit pages of chapter list will be fetched. You can change this in extension settings.\n\n")
+            if (authors.size > AUTHORS_UPPER_LIMIT) {
+                others.addAll(authors.map { "Author" to it.first })
+            }
+            val prefChapterFetchLimit = preferences.chapterFetchLimit
+            description = MarkdownDescription.Builder()
+                .description(
+                    "IMPORTANT: Only first $prefChapterFetchLimit pages of chapter list will be fetched. You can change this in extension settings."
+                        .takeIf { prefChapterFetchLimit < data.totalPages },
+                )
+                .description(
+                    data.description?.let { html ->
+                        Jsoup.parseBodyFragment(decodeUnicode(html)).body().apply { select("a").remove() }
+                    },
+                )
+                .field("Type", data.type)
+                .apply {
+                    for ((type, values) in others.groupBy { it.first }) {
+                        field(type, values.map { it.second })
+                    }
                 }
-
-                data.description?.let {
-                    val desc = Jsoup.parseBodyFragment(
-                        decodeUnicode(it),
-                    )
-                    desc.select("a").remove()
-
-                    append(desc.wholeText().trim())
-                    append("\n\n")
-                }
-
-                append("Type: ", data.type, "\n\n")
-
-                if (authors.size > AUTHORS_UPPER_LIMIT) {
-                    others.addAll(authors.map { "Author" to it.first })
-                }
-
-                for ((type, values) in others.groupBy { it.first }) {
-                    append(type, ":\n")
-                    values.forEach { append("• ", it.second, "\n") }
-                    append("\n")
-                }
-                if (data.aliases.isNotEmpty()) {
-                    append("Aliases:\n")
-                    data.aliases.forEach { append("• ", it, "\n") }
-                    append("\n")
-                }
-            }.trim()
-            genre = tags.joinToString()
+                .altTitles(data.aliases, "Aliases")
+                .build()
+            genres = tags.toList()
             status = when {
-                publishingStatus.contains("Ongoing") -> SManga.ONGOING
+                publishingStatus.contains("Ongoing") -> SManga.Status.ONGOING
 
-                publishingStatus.contains("Completed") -> SManga.COMPLETED
+                publishingStatus.contains("Completed") -> SManga.Status.COMPLETED
 
-                publishingStatus.contains("On Hiatus") -> SManga.ON_HIATUS
+                publishingStatus.contains("On Hiatus") -> SManga.Status.ON_HIATUS
 
-                publishingStatus.contains("Licensed") -> SManga.LICENSED
+                publishingStatus.contains("Licensed") -> SManga.Status.LICENSED
 
                 listOf("Dropped", "Cancelled", "Not Updated", "Abandoned", "Removed")
-                    .any { publishingStatus.contains(it) } -> SManga.CANCELLED
+                    .any { publishingStatus.contains(it) } -> SManga.Status.CANCELLED
 
-                else -> SManga.UNKNOWN
+                else -> SManga.Status.UNKNOWN
             }
-            thumbnail_url = resolveThumbnail(data)
+            thumbnailUrl = resolveThumbnail(data)
             memo = buildJsonObject {
                 put("authors", authors.map { it.second }.toJsonElement())
             }
@@ -469,19 +467,19 @@ abstract class Dynasty :
             title = data.title
             author = authors.joinToString { it.first }
             artist = author
-            description = buildString {
-                append("Type: ", CHAPTER_TYPE, "\n\n")
-                for ((type, values) in others.groupBy { it.first }) {
-                    append(type, ":\n")
-                    values.forEach { append("• ", it.second, "\n") }
-                    append("\n")
+            description = MarkdownDescription.Builder()
+                .field("Type", CHAPTER_TYPE)
+                .apply {
+                    for ((type, values) in others.groupBy { it.first }) {
+                        field(type, values.map { it.second })
+                    }
                 }
-                append("Released: ", data.releasedOn)
-            }.trim()
-            genre = tags.joinToString()
-            thumbnail_url = buildCoverUrl(data.pages.first().url)
-            status = SManga.COMPLETED
-            update_strategy = UpdateStrategy.ONLY_FETCH_ONCE
+                .field("Released", data.releasedOn)
+                .build()
+            genres = tags.toList()
+            thumbnailUrl = buildCoverUrl(data.pages.first().url)
+            status = SManga.Status.COMPLETED
+            updateStrategy = UpdateStrategy.ONLY_FETCH_ONCE
             memo = buildJsonObject {
                 put("authors", authors.map { it.second }.toJsonElement())
             }
@@ -508,8 +506,8 @@ abstract class Dynasty :
                 SChapter.create().apply {
                     url = "/$CHAPTERS_DIR/$permalink"
                     name = chapterName
-                    scanlator = tags.filter { it.type == "Scanlator" }.joinToString { it.name }
-                    date_upload = dateFormat.tryParseDate(releasedOn)
+                    scanlators = tags.filter { it.type == "Scanlator" }.map { it.name }
+                    dateUpload = dateFormat.tryParseDate(releasedOn)
                 }.also(chapterList::add)
             }
         }
@@ -524,12 +522,12 @@ abstract class Dynasty :
     private fun individualChapterParse(data: ChapterResponse): SChapter = SChapter.create().apply {
         url = "/$CHAPTERS_DIR/${data.permalink}"
         name = "Chapter"
-        scanlator = data.tags.filter { it.type == "Scanlator" }.joinToString { it.name }
-        date_upload = dateFormat.tryParseDate(data.releasedOn)
+        scanlators = data.tags.filter { it.type == "Scanlator" }.map { it.name }
+        dateUpload = dateFormat.tryParseDate(data.releasedOn)
     }
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val chapterPath = "$baseUrl${chapter.url}".toHttpUrl().pathSegments
+        val chapterPath = getChapterUrl(chapter).toHttpUrl().pathSegments
 
         assert(
             chapterPath.size == 2 &&
@@ -545,18 +543,23 @@ abstract class Dynasty :
 
         val data = client.get(url, Fetch.XHR).parseAs<ChapterResponse>()
 
+        val base = baseUrl.toHttpUrl()
         return data.pages.mapIndexed { index, page ->
-            Page(index, imageUrl = baseUrl + page.url)
+            Page(index, imageUrl = base.resolve(page.url)!!.toString())
         }
     }
 
-    override suspend fun fetchRelatedMangaList(manga: SManga): List<SManga> {
+    override suspend fun getRelatedMangaList(manga: SManga): List<SManga> {
         val authorSlug = manga.memo.getArrayOrNull("authors")
             ?.map { it.string }
             ?.randomOrNull()
             ?: return emptyList()
 
-        val data = client.get("$baseUrl/authors/$authorSlug.json", Fetch.XHR).parseAs<AuthorResponse>()
+        val url = baseUrl.toHttpUrl().newBuilder()
+            .addPathSegment("authors")
+            .addPathSegment("$authorSlug.json")
+            .build()
+        val data = client.get(url, Fetch.XHR).parseAs<AuthorResponse>()
         val related = LinkedHashSet<MangaEntry>()
 
         data.taggables.forEach { taggable ->
@@ -665,7 +668,7 @@ abstract class Dynasty :
     }
 
     private fun buildCoverUrl(file: String): String {
-        val path = "$baseUrl$file".toHttpUrl()
+        val path = baseUrl.toHttpUrl().resolve(file)!!
             .encodedPath
             .removePrefix("/")
 

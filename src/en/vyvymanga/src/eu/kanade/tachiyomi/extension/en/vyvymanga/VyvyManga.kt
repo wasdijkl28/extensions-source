@@ -1,27 +1,33 @@
 package eu.kanade.tachiyomi.extension.en.vyvymanga
 
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
+import keiyoushi.network.addCookie
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.utils.MarkdownDescription
 import keiyoushi.utils.asJsoup
+import keiyoushi.utils.attrOrNull
 import keiyoushi.utils.md5
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.string
 import keiyoushi.utils.toJsonElement
+import keiyoushi.utils.tryParseDate
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
 import okhttp3.Response
-import java.time.LocalDate
+import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -33,35 +39,43 @@ import kotlin.time.Duration.Companion.seconds
 
 @Source
 abstract class VyvyManga : KeiSource() {
-    private val dateFormat = DateTimeFormatter.ofPattern("MMM dd, yyy", Locale.US)
-    private val relativeDateRegex = Regex("""(\d+)""")
+    // The layout the parsers read, also when the user picked the classic one in WebView
+    override fun OkHttpClient.Builder.configureClient() = addCookie("design" to "v2")
 
-    // Popular
-    override suspend fun getPopularManga(page: Int): MangasPage {
-        val url = "$baseUrl/search" + if (page != 1) "?page=$page" else ""
+    private val dateFormat = DateTimeFormatter.ofPattern("MMM dd, yyyy", Locale.US)
+    private val relativeDateRegex = Regex("""(\d+)""")
+    private val ratingRegex = Regex("""([\d.]+)/10 \(([\d,]+) votes\)""")
+
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
+        val url = "$baseUrl/search".toHttpUrl().newBuilder().apply {
+            if (page != 1) addQueryParameter("page", page.toString())
+        }.build()
         return parseMangasPage(client.get(url, Fetch.DOCUMENT))
     }
 
     private fun parseMangasPage(response: Response): MangasPage {
         val document = response.asJsoup()
-        val mangas = document.select(".comic-item").map { element ->
-            SManga.create().apply {
-                setUrlWithoutDomain(element.selectFirst("a")!!.absUrl("href"))
-                title = element.selectFirst(".comic-title")!!.text()
-                thumbnail_url = element.selectFirst(".comic-image img.image.lozad")?.absUrl("data-src")
-            }
+        val mangas = document.select(".book-list .comic-card > a").map { element ->
+            val cover = element.selectFirst("img.v2-cover")
+            SManga(
+                url = "/manga/${element.absUrl("href").toHttpUrl().pathSegments[1]}",
+                title = element.selectFirst("h3")!!.text(),
+                // The first covers load eagerly, the rest through lozad
+                thumbnailUrl = cover?.absUrl(if (cover.hasAttr("data-src")) "data-src" else "src"),
+            )
         }
         val hasNextPage = document.selectFirst("[rel=next]") != null
         return MangasPage(mangas, hasNextPage)
     }
 
-    // Latest
-    override suspend fun getLatestUpdates(page: Int): MangasPage {
-        val url = "$baseUrl/search?sort=updated_at" + if (page != 1) "&page=$page" else ""
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
+        val url = "$baseUrl/search".toHttpUrl().newBuilder().apply {
+            addQueryParameter("sort", "updated_at")
+            if (page != 1) addQueryParameter("page", page.toString())
+        }.build()
         return parseMangasPage(client.get(url, Fetch.DOCUMENT))
     }
 
-    // Search
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val url = "$baseUrl/search".toHttpUrl().newBuilder()
             .addQueryParameter("q", query)
@@ -71,6 +85,7 @@ abstract class VyvyManga : KeiSource() {
             when (filter) {
                 is SearchType -> url.addQueryParameter("search_po", filter.selected)
                 is SearchDescription -> if (filter.state) url.addQueryParameter("check_search_desc", "1")
+                is HasChapterFilter -> url.addQueryParameter("has_chapter", if (filter.state) "1" else "0")
                 is AuthorSearchType -> url.addQueryParameter("author_po", filter.selected)
                 is AuthorFilter -> url.addQueryParameter("author", filter.state)
                 is StatusFilter -> url.addQueryParameter("completed", filter.selected)
@@ -89,81 +104,89 @@ abstract class VyvyManga : KeiSource() {
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
-        if (url.host != baseUrl.toHttpUrl().host || url.pathSegments.size < 2) {
-            return null
-        }
+        // Mirrors differ only in their top-level domain
+        if (url.host.removePrefix("www.").substringBeforeLast('.') != baseUrl.toHttpUrl().host.substringBeforeLast('.')) return null
+        if (url.pathSegments.size < 2 || url.pathSegments[0] != "manga") return null
 
         val mangaUrl = "/manga/${url.pathSegments[1]}"
-        val manga = SManga.create().apply {
-            this.url = mangaUrl
-        }
-
-        return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false)
-            .manga
-            .apply {
-                initialized = true
-                this.url = mangaUrl
-            }
+        return parseManga(mangaUrl, client.get("$baseUrl$mangaUrl", Fetch.DOCUMENT).asJsoup())
+            .apply { initialized = true }
     }
 
-    // Updates
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
         val mangaUrl = manga.url
-        val document = client.get(baseUrl + mangaUrl, Fetch.DOCUMENT).asJsoup()
+        val document = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
 
-        val manga = SManga.create().apply {
-            title = document.selectFirst("h1")!!.text()
-            artist = document.selectFirst(".pre-title:contains(Artist) ~ a")?.text()
-            author = document.selectFirst(".pre-title:contains(Author) ~ a")?.text()
-            description = document.selectFirst(".summary > .content")?.text()
-            genre = document.select(".pre-title:contains(Genres) ~ a").joinToString { it.text() }
-            status = when (document.selectFirst(".pre-title:contains(Status) ~ span:not(.space)")?.text()) {
-                "Ongoing" -> SManga.ONGOING
-                "Completed" -> SManga.COMPLETED
-                else -> SManga.UNKNOWN
-            }
-            thumbnail_url = document.selectFirst(".img-manga img")?.absUrl("src")
-        }
-
-        val updatedChapters = document.select(".list-group > a").mapIndexed { index, element ->
-            SChapter.create().apply {
-                val chapterDate = parseChapterDate(element.selectFirst("> p")?.text())
-                val title = element.selectFirst("span")!!.text()
-                // Avoid the dynamic URLs
-                url = "$chapterDate:$title".md5().toHexString().takeLast(10)
-                name = title
-                date_upload = chapterDate
+        // Stored chapters by name: links expire and recent rows show relative dates
+        val storedChapters = chapters.associateBy { it.name }
+        val updatedChapters = document.select(".list-group > a").map { element ->
+            val name = element.chapterName()
+            val dateText = element.selectFirst(".v2-ch-date")?.text()
+            val chapterDate = parseChapterDate(dateText)
+            val stored = storedChapters[name]
+            SChapter(
+                url = stored?.url ?: "$chapterDate:$name".md5().toHexString().takeLast(10),
+                name = name,
+                chapterNumber = element.id().removePrefix("chapter-").toFloatOrNull() ?: -1f,
+                scanlators = listOfNotNull(element.attrOrNull("title")?.removePrefix("Uploaded by ")),
+                dateUpload = if (stored != null && dateText?.endsWith("ago") == true) stored.dateUpload else chapterDate,
                 memo = buildJsonObject {
                     put("mangaUrl", mangaUrl)
                     put("chapterUrl", element.absUrl("href"))
+                },
+            )
+        }
+
+        return SMangaUpdate(parseManga(mangaUrl, document), updatedChapters)
+    }
+
+    private fun parseManga(url: String, document: Document): SManga {
+        val title = document.selectFirst("h1")!!.text()
+        val stats = document.select(".v2-hero-head > div:has(.fa-star) > span")
+        val rating = document.selectFirst(".v2-hero-head span:has(> .fa-star)")?.text()
+            ?.let { ratingRegex.find(it) }
+            ?.takeIf { it.groupValues[2] != "0" }
+
+        return SManga(
+            url = url,
+            title = title,
+            thumbnailUrl = document.selectFirst("img.manga-cover-main")?.absUrl("src"),
+            artist = document.select("dt:contains(Artist) + dd a").eachText().joinToString().ifEmpty { null },
+            author = document.select("dt:contains(Author) + dd a").eachText().joinToString().ifEmpty { null },
+            status = stats.firstNotNullOfOrNull {
+                when (it.text()) {
+                    "Ongoing" -> SManga.Status.ONGOING
+                    "Completed" -> SManga.Status.COMPLETED
+                    else -> null
                 }
-            }
-        }
-
-        return SMangaUpdate(manga, updatedChapters)
+            } ?: SManga.Status.UNKNOWN,
+            description = MarkdownDescription.Builder()
+                .rating(rating?.groupValues?.get(1)?.toDoubleOrNull(), votes = rating?.groupValues?.get(2)?.replace(",", "")?.toIntOrNull())
+                .description(document.selectFirst(".summary > .content")?.wholeText())
+                .altTitles(document.selectFirst("h1.title + p")?.text()?.split(',', ';').orEmpty().filter { it.trim() != title })
+                .build(),
+            genres = document.select("dt:contains(Genres) + dd a").eachText(),
+        )
     }
 
-    override fun getChapterUrl(chapter: SChapter): String = chapter.memo["chapterUrl"]?.string ?: run {
-        if (chapter.url.startsWith("http")) {
-            chapter.url
-        } else {
-            baseUrl + chapter.url
-        }
-    }
+    // Volume and chapter, as the site's classic design writes them
+    private fun Element.chapterName() = listOfNotNull(selectFirst(".v2-ch-vol")?.text(), selectFirst(".v2-ch-name")!!.text()).joinToString(" ")
 
-    // Pages
+    override fun getChapterUrl(chapter: SChapter): String = chapter.memo["chapterUrl"]?.string
+        ?: baseUrl.toHttpUrl().resolve(chapter.url)!!.toString()
+
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val mangaUrl = chapter.memo["mangaUrl"]?.string ?: error("Refresh to reload chapters")
 
         // Chapter links expire after a few hours
-        val url = client.get(baseUrl + mangaUrl, Fetch.DOCUMENT).asJsoup()
+        val url = client.get("$baseUrl$mangaUrl", Fetch.DOCUMENT).asJsoup()
             .select(".list-group > a")
-            .firstOrNull { it.selectFirst("span")!!.text() == chapter.name }
+            .firstOrNull { it.chapterName() == chapter.name }
             ?.absUrl("href")
             ?: error("Refresh to reload chapters")
 
@@ -173,15 +196,12 @@ abstract class VyvyManga : KeiSource() {
         }
     }
 
-    // Date parsing
     private fun parseChapterDate(date: String?): Long {
         date ?: return 0L
 
         return when {
             date.endsWith("ago") -> parseRelativeDate(date)
-            else -> runCatching {
-                LocalDate.parse(date, dateFormat).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
-            }.getOrDefault(0L)
+            else -> dateFormat.tryParseDate(date, ZoneOffset.UTC)
         }
     }
 
@@ -198,26 +218,23 @@ abstract class VyvyManga : KeiSource() {
         }
     }
 
-    // Filters
     override val supportsFilterFetching = true
 
     override suspend fun fetchFilterData(): JsonElement {
         val document = client.get("$baseUrl/search", Fetch.DOCUMENT).asJsoup()
 
-        return document.select(".check-genre div div:has(.checkbox-genre)").map {
-            GenreData(
-                it.select("label").text(),
-                it.select(".checkbox-genre").attr("data-value"),
-            )
+        return document.select(".checkbox-genre[data-value]").map {
+            GenreData(it.text(), it.attr("data-value"))
         }.toJsonElement()
     }
 
     override fun getFilterList(data: JsonElement?): FilterList {
-        val genres = data?.parseAs<List<GenreData>>()?.map { it.toGenre() } ?: emptyList()
+        val genres = data?.parseAs<List<GenreData>>()?.map { it.toGenre() }.orEmpty()
 
         val filterList = buildList {
             add(SearchType())
             add(SearchDescription())
+            add(HasChapterFilter())
             add(AuthorSearchType())
             add(AuthorFilter())
             add(StatusFilter())

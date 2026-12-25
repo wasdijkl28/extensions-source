@@ -1,60 +1,74 @@
 package eu.kanade.tachiyomi.multisrc.mangacatalog
 
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.utils.MarkdownDescription
 import keiyoushi.utils.asJsoup
+import keiyoushi.utils.attrOrNull
+import keiyoushi.utils.textOrNull
+import keiyoushi.utils.tryParse
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import kotlin.time.Instant
 
 // Based On the original manga maniac source
 // MangaCatalog is a network of sites for single franshise sites
 
 abstract class MangaCatalog : KeiSource() {
 
-    open val sourceList = listOf(
-        Pair(name, baseUrl),
-    ).sortedBy { it.first }.distinctBy { it.second }
-
-    // Info
+    // Title and slug of each series of the site
+    abstract val sourceList: List<Pair<String, String>>
 
     override val supportsLatest = false
 
-    // Popular
-    override suspend fun getPopularManga(page: Int): MangasPage = MangasPage(sourceList.map { popularMangaFromPair(it.first, it.second) }, false)
+    override suspend fun getPopularMangaList(page: Int): MangasPage = MangasPage(sourceList.map { popularMangaFromPair(it.first, it.second) }, false)
 
-    private fun popularMangaFromPair(name: String, sourceurl: String): SManga = SManga.create().apply {
+    private fun popularMangaFromPair(name: String, slug: String): SManga = SManga.create().apply {
         title = name
-        url = sourceurl
+        url = slug
     }
 
-    // Latest
-    override suspend fun getLatestUpdates(page: Int): MangasPage = throw UnsupportedOperationException()
+    // Library entries from before slugs hold the absolute series URL, often on a dead host
+    protected open fun mangaSlug(url: String): String = url.trimEnd('/').substringAfterLast('/')
 
-    // Search
+    override suspend fun getLatestMangaList(page: Int): MangasPage = throw UnsupportedOperationException()
 
+    // Romaji titles are only in the slugs
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
-        val mangas = sourceList.filter {
-            it.first.contains(query, ignoreCase = true)
-        }.map {
-            popularMangaFromPair(it.first, it.second)
+        val slugQuery = query.trim().replace(' ', '-')
+        val mangas = sourceList.filter { (name, slug) ->
+            name.contains(query, ignoreCase = true) || slug.contains(slugQuery, ignoreCase = true)
+        }.map { (name, slug) ->
+            popularMangaFromPair(name, slug)
         }
         return MangasPage(mangas, false)
     }
 
-    // Manga and chapter URLs are stored as absolute URLs
-    override fun getMangaUrl(manga: SManga): String = manga.url
+    override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
+        if (url.host != baseUrl.toHttpUrl().host) return null
+        val slug = mangaSlug(url.encodedPath)
+        return sourceList.firstOrNull { it.second == slug }
+            ?.let { (name, slug) -> popularMangaFromPair(name, slug) }
+    }
 
-    override fun getChapterUrl(chapter: SChapter): String = chapter.url
+    override fun getMangaUrl(manga: SManga): String = "$baseUrl/manga/${mangaSlug(manga.url)}/"
+
+    // Chapters from before paths hold the absolute URL, often on a dead host
+    override fun getChapterUrl(chapter: SChapter): String = baseUrl + chapterPath(chapter.url)
+
+    private fun chapterPath(url: String): String = if (url.startsWith("http")) url.toHttpUrl().encodedPath else url
 
     // Details and chapters come from the same page
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
@@ -64,36 +78,52 @@ abstract class MangaCatalog : KeiSource() {
         return SMangaUpdate(mangaDetailsParse(document), chapterListParse(document))
     }
 
-    // Details
-
+    // Sites of the network move one at a time to a layout with /series/ and /chapters/ URLs;
+    // their old /manga/ URLs redirect to it
     open fun mangaDetailsParse(document: Document): SManga = SManga.create().apply {
-        val info = document.select("div.bg-bg-secondary > div.px-6 > div.flex-col").text()
-        title = document.select("div.container > h1").text()
-        description = if ("Description" in info) info.substringAfter("Description").trim() else info
-        thumbnail_url = document.select("div.flex > img").attr("abs:src")
+        val series = document.selectFirst("section.series-overview")
+        if (series != null) {
+            title = series.selectFirst("h1")!!.text()
+            description = MarkdownDescription.Builder()
+                .description(series.selectFirst(".series-description"))
+                .build()
+            thumbnailUrl = series.selectFirst(".series-cover img")?.attrOrNull("abs:src")
+            genres = series.select(".genre-list a").map { it.text() }
+            status = when (series.selectFirst(".series-facts dt:containsOwn(Status) + dd")?.text()) {
+                "publishing" -> SManga.Status.ONGOING
+                "finished" -> SManga.Status.COMPLETED
+                else -> SManga.Status.UNKNOWN
+            }
+            return@apply
+        }
+        val info = document.selectFirst("div.bg-bg-secondary > div.px-6 > div.flex-col")?.textOrNull()
+        title = document.selectFirst("div.container > h1")!!.text()
+        description = MarkdownDescription.Builder()
+            .description(info?.substringAfter("Description"))
+            .build()
+        thumbnailUrl = document.selectFirst("div.flex > img")?.attrOrNull("abs:src")
     }
 
-    // Chapters
-
-    open fun chapterListSelector(): String = "div.w-full > div.bg-bg-secondary > div.grid"
+    open fun chapterListSelector(): String = "div.w-full > div.bg-bg-secondary > div.grid, #chapter-entries li[data-chapter-entry] > a"
 
     open fun chapterFromElement(element: Element): SChapter = SChapter.create().apply {
-        val name1 = element.select(".col-span-4 > a").text()
-        val name2 = element.select(".text-xs:not(a)").text()
-        name = if (name2.isEmpty()) {
-            name1
-        } else {
-            "$name1 - $name2"
+        if (element.hasAttr("href")) {
+            name = element.selectFirst(".chapter-row-copy")!!.text()
+            setUrlWithoutDomain(element.absUrl("href"))
+            dateUpload = Instant.tryParse(element.selectFirst("time")?.attr("datetime"))
+            return@apply
         }
-        url = element.select(".col-span-4 > a").attr("abs:href")
+        val link = element.selectFirst(".col-span-4 > a")!!
+        val subtitle = element.selectFirst(".text-xs:not(a)")?.textOrNull()
+        name = listOfNotNull(link.text(), subtitle).joinToString(" - ")
+        setUrlWithoutDomain(link.absUrl("href"))
     }
 
     private fun chapterListParse(document: Document): List<SChapter> = document.select(chapterListSelector()).map { chapterFromElement(it) }
 
-    // Pages
-
     override suspend fun getPageList(chapter: SChapter): List<Page> = pageListParse(client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup())
 
-    open fun pageListParse(document: Document): List<Page> = document.select("img[data-src]")
-        .mapIndexed { index, img -> Page(index, imageUrl = img.attr("abs:data-src")) }
+    // First page in src, the lazy-loaded rest in data-src
+    open fun pageListParse(document: Document): List<Page> = document.select("img.js-page:not(noscript img), img.pages__img, figure.page-slot > img")
+        .mapIndexed { index, img -> Page(index, imageUrl = img.attrOrNull("abs:data-src") ?: img.absUrl("src")) }
 }

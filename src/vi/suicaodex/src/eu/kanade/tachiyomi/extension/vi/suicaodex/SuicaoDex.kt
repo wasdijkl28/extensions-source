@@ -2,16 +2,16 @@ package eu.kanade.tachiyomi.extension.vi.suicaodex
 
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.attrOrNull
 import keiyoushi.utils.firstInstanceOrNull
@@ -40,7 +40,7 @@ abstract class SuicaoDex : KeiSource() {
     // ============================== Popular =======================================
 
     // "BXH truyện" ranking on the homepage. Server-side rendered, not paginated.
-    override suspend fun getPopularManga(page: Int): MangasPage {
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
         if (page > 1) return MangasPage(emptyList(), false)
 
         val document = client.get("$baseUrl/", Fetch.DOCUMENT).asJsoup()
@@ -56,7 +56,7 @@ abstract class SuicaoDex : KeiSource() {
                     ?.removePrefix("Bìa truyện ")
                     ?: element.selectFirst("span.line-clamp-2")?.text()
                     ?: throw IllegalArgumentException("Missing manga title in ranking entry")
-                thumbnail_url = element.selectFirst("img")?.attrOrNull("src")
+                thumbnailUrl = element.selectFirst("img")?.attrOrNull("src")
                 memo = buildJsonObject {
                     put("slug", href.substringAfterLast('/'))
                 }
@@ -68,7 +68,7 @@ abstract class SuicaoDex : KeiSource() {
 
     // ============================== Latest ========================================
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = searchManga(page, "", FilterList())
+    override suspend fun getLatestMangaList(page: Int): MangasPage = searchManga(page, "", FilterList())
 
     // ============================== Search ========================================
 
@@ -147,28 +147,15 @@ abstract class SuicaoDex : KeiSource() {
 
     // ============================== Details & Chapters ============================
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
-        val detailsDeferred = if (fetchDetails) {
-            async { client.get("$apiUrl/v1/manga/${manga.url}", Fetch.XHR).parseAs<MangaDto>().toSManga() }
-        } else {
-            null
-        }
-        val chaptersDeferred = if (fetchChapters) {
-            async { fetchAllChapters(manga.url) }
-        } else {
-            null
-        }
-
-        SMangaUpdate(
-            manga = detailsDeferred?.await() ?: manga,
-            chapters = chaptersDeferred?.await() ?: chapters,
-        )
-    }
+    ): SMangaUpdate = SMangaUpdate(
+        manga = { if (fetchDetails) client.get("$apiUrl/v1/manga/${manga.url}", Fetch.XHR).parseAs<MangaDto>().toSManga() else manga },
+        chapters = { if (fetchChapters) fetchAllChapters(manga.url) else chapters },
+    )
 
     private suspend fun fetchAllChapters(mangaId: String): List<SChapter> = coroutineScope {
         fun chapterUrl(page: Int) = "$apiUrl/v1/manga/$mangaId/chapters".toHttpUrl().newBuilder()

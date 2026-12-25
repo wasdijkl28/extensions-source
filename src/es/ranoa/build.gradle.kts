@@ -1,0 +1,23 @@
+import io.github.keiyoushi.gradle.api.ContentWarning
+
+plugins {
+    alias(kei.plugins.extension)
+}
+
+keiyoushi {
+    name = "Ranoa"
+    versionCode = 1
+    contentWarning = ContentWarning.SAFE
+
+    source {
+        lang = "es"
+        baseUrl = "https://www.ranoa.lat"
+    }
+
+    deeplink {
+        host("www.ranoa.lat")
+        host("ranoa.lat")
+        path("/manga")
+        path("/manga/..*")
+    }
+}

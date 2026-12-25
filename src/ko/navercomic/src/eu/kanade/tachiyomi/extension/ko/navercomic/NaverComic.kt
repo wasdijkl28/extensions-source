@@ -1,25 +1,28 @@
 package eu.kanade.tachiyomi.extension.ko.navercomic
 
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.source.model.getUrlWithoutDomain
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.tryParseDate
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Response
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.Locale
+import kotlin.time.Clock
 
-private val dateFormat = DateTimeFormatter.ofPattern("yy.M.d")
+private val dateFormat = DateTimeFormatter.ofPattern("yy.M.d", Locale.ROOT)
 private val seoulZone = ZoneId.of("Asia/Seoul")
 
 @Source
@@ -33,20 +36,35 @@ abstract class NaverComic : KeiSource() {
 
     private val isChallenge: Boolean get() = mType != "webtoon"
 
-    internal val mobileUrl = "https://m.comic.naver.com"
+    private val mobileUrl get() = "https://m.${baseUrl.toHttpUrl().host}"
 
     // 1.4 stored absolute m.comic.naver.com URLs for entries added from popular/latest
-    private fun SManga.titleId() = url.substringAfter("titleId=").substringBefore("&")
+    private fun SManga.titleId() = baseUrl.toHttpUrl().resolve(url)!!.queryParameter("titleId")!!
 
-    override fun getMangaUrl(manga: SManga): String = "$baseUrl/$mType/list?titleId=${manga.titleId()}"
+    private fun apiUrl(path: String, vararg query: Pair<String, Any>) = "$baseUrl/api/$path".toHttpUrl().newBuilder()
+        .apply { query.forEach { (name, value) -> addQueryParameter(name, value.toString()) } }
+        .build()
 
-    // ============================== Popular ==============================
+    override fun getMangaUrl(manga: SManga): String = "$baseUrl/$mType/list".toHttpUrl().newBuilder()
+        .addQueryParameter("titleId", manga.titleId())
+        .build()
+        .toString()
 
-    override suspend fun getPopularManga(page: Int): MangasPage = if (isChallenge) {
-        client.get("$baseUrl/api/$mType/list?order=VIEW&page=$page", Fetch.XHR).let(::parseMangaList)
-    } else {
-        client.get("$mobileUrl/$mType/weekday?sort=ALL_READER", Fetch.DOCUMENT).let(::parseMangaList)
+    override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
+        if (url.host.removePrefix("m.") != baseUrl.toHttpUrl().host || url.pathSegments.firstOrNull() != mType) return null
+        val titleId = url.queryParameter("titleId")?.takeIf { it.toIntOrNull() != null } ?: return null
+        return fetchManga(titleId).apply { initialized = true }
     }
+
+    override suspend fun getPopularMangaList(page: Int): MangasPage = if (isChallenge) {
+        client.get(apiUrl("$mType/list", "order" to "VIEW", "page" to page), Fetch.XHR).let(::parseMangaList)
+    } else {
+        client.get(weekdayUrl("ALL_READER"), Fetch.DOCUMENT).let(::parseMangaList)
+    }
+
+    private fun weekdayUrl(sort: String) = "$mobileUrl/$mType/weekday".toHttpUrl().newBuilder()
+        .addQueryParameter("sort", sort)
+        .build()
 
     private fun parseMangaList(response: Response): MangasPage {
         return if (isChallenge) {
@@ -58,77 +76,62 @@ abstract class NaverComic : KeiSource() {
         } else {
             val document = response.asJsoup()
             val mangas = document.select(".list_toon > [class='item ']").mapNotNull { element ->
-                val url = element.selectFirst("a")?.attr("abs:href") ?: return@mapNotNull null
+                val url = element.selectFirst("a")?.absUrl("href") ?: return@mapNotNull null
                 val title = element.selectFirst("strong")?.text() ?: return@mapNotNull null
 
-                SManga.create().apply {
-                    setUrlWithoutDomain(url)
-                    this.title = title
-                    this.author = element.selectFirst("span.author")?.text()?.split(" / ")?.joinToString() ?: ""
-                    this.thumbnail_url = element.selectFirst("img")?.attr("abs:src")
-                }
+                SManga(
+                    url = getUrlWithoutDomain(url),
+                    title = title,
+                    thumbnailUrl = element.selectFirst("img")?.absUrl("src"),
+                    author = element.selectFirst("span.author")?.text()?.split(" / ")?.joinToString(),
+                )
             }
             MangasPage(mangas, false)
         }
     }
 
-    // ============================== Latest ===============================
-
-    override suspend fun getLatestUpdates(page: Int): MangasPage = if (isChallenge) {
-        client.get("$baseUrl/api/$mType/list?order=UPDATE&page=$page", Fetch.XHR).let(::parseMangaList)
+    override suspend fun getLatestMangaList(page: Int): MangasPage = if (isChallenge) {
+        client.get(apiUrl("$mType/list", "order" to "UPDATE", "page" to page), Fetch.XHR).let(::parseMangaList)
     } else {
-        client.get("$mobileUrl/$mType/weekday?sort=UPDATE", Fetch.DOCUMENT).let(::parseMangaList)
+        client.get(weekdayUrl("UPDATE"), Fetch.DOCUMENT).let(::parseMangaList)
     }
 
-    // ============================== Search ===============================
-
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
-        val result = client.get("$baseUrl/api/search/$mType?keyword=$query&page=$page", Fetch.XHR)
+        val result = client.get(apiUrl("search/$mType", "keyword" to query, "page" to page), Fetch.XHR)
             .parseAs<ApiMangaSearchResponse>()
         return MangasPage(result.toSMangas(mType), result.hasNextPage)
     }
 
-    // ============================== Details ==============================
-
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
+    ): SMangaUpdate {
         val titleId = manga.titleId()
 
-        val details = if (fetchDetails) {
-            async {
-                client.get("$baseUrl/api/article/list/info?titleId=$titleId", Fetch.XHR)
-                    .parseAs<Manga>()
-                    .toSManga(mType)
-                    .apply { url = manga.url }
-            }
-        } else {
-            null
-        }
-
-        val chapterList = if (fetchChapters) {
-            async { fetchChapterList(titleId) }
-        } else {
-            null
-        }
-
-        SMangaUpdate(
-            details?.await() ?: manga,
-            chapterList?.await() ?: chapters,
+        return SMangaUpdate(
+            manga = {
+                if (fetchDetails) {
+                    fetchManga(titleId).apply { url = manga.url }
+                } else {
+                    manga
+                }
+            },
+            chapters = { if (fetchChapters) fetchChapterList(titleId) else chapters },
         )
     }
 
-    // ============================= Chapters ==============================
+    private suspend fun fetchManga(titleId: String) = client.get(apiUrl("article/list/info", "titleId" to titleId), Fetch.XHR)
+        .parseAs<Manga>()
+        .toSManga(mType)
 
     private suspend fun fetchChapterList(titleId: String): List<SChapter> {
         val chapters = mutableListOf<SChapter>()
         var page = 1
 
         while (true) {
-            val result = client.get("$baseUrl/api/article/list?titleId=$titleId&page=$page", Fetch.XHR)
+            val result = client.get(apiUrl("article/list", "titleId" to titleId, "page" to page), Fetch.XHR)
                 .parseAs<ApiMangaChapterListResponse>()
 
             chapters.addAll(
@@ -146,23 +149,24 @@ abstract class NaverComic : KeiSource() {
     }
 
     private fun parseChapterDate(date: String): Long = if (date.contains(":")) {
-        System.currentTimeMillis()
+        Clock.System.now().toEpochMilliseconds()
     } else {
         dateFormat.tryParseDate(date, seoulZone)
     }
 
-    // =============================== Pages ===============================
-
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val document = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
 
-        var urls = document.select(".wt_viewer img").map { it.attr("abs:src").ifEmpty { it.attr("src") } }
+        var urls = document.select(".wt_viewer img").map { it.absUrl("src") }
         if (urls.isEmpty()) {
             urls = document.select(".toon_view_lst img.toon_image").map {
-                it.attr("abs:data-src").ifEmpty { it.attr("abs:src") }
+                it.absUrl("data-src").ifEmpty { it.absUrl("src") }
             }
         }
 
-        return urls.mapIndexed { index, url -> Page(index, imageUrl = url) }
+        // One track per episode, played from the first page
+        val music = document.selectFirst("audio#bgmPlayer source[src]")?.absUrl("src")?.takeIf { it.isNotEmpty() }
+
+        return urls.mapIndexed { index, url -> Page(index, imageUrl = url, musicKey = music) }
     }
 }

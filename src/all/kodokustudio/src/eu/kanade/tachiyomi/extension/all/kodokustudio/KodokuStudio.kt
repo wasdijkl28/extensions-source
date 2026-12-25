@@ -4,15 +4,15 @@ import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import kotlinx.coroutines.async
@@ -24,11 +24,11 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 abstract class KodokuStudio :
     KeiSource(),
     ConfigurableSource {
-    override suspend fun getLatestUpdates(page: Int): MangasPage = getPopularManga(page)
+    override suspend fun getLatestMangaList(page: Int): MangasPage = getPopularMangaList(page)
 
     private val preferences by getPreferencesLazy()
 
-    override suspend fun getPopularManga(page: Int): MangasPage = coroutineScope {
+    override suspend fun getPopularMangaList(page: Int): MangasPage = coroutineScope {
         val series = async { client.get("$baseUrl/api/series", Fetch.XHR).parseAs<List<SeriesDto>>() }
         val chapters = async { client.get("$baseUrl/api/series/$SLUG/chapters", Fetch.XHR).parseAs<List<ChapterEntryDto>>() }
         val detail = series.await().first { it.slug == SLUG }
@@ -39,39 +39,35 @@ abstract class KodokuStudio :
     }
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
-        val mangas = getPopularManga(page).mangas
+        val mangas = getPopularMangaList(page).mangas
             .filter { it.title.contains(query, ignoreCase = true) }
         return MangasPage(mangas, false)
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
+    ): SMangaUpdate {
         val slug = manga.url.substringBefore('/')
         val lang = manga.url.substringAfter('/', "en")
-        val details = async {
-            if (fetchDetails) {
-                client.get("$baseUrl/api/series/$slug", Fetch.XHR).parseAs<SeriesDto>().toSManga(lang)
-            } else {
-                manga
-            }
-        }
-        val chapterList = async {
-            if (fetchChapters) {
-                val showLocked = preferences.getBoolean(SHOW_LOCKED, false)
-                client.get("$baseUrl/api/series/$slug/chapters", Fetch.XHR)
-                    .parseAs<List<ChapterEntryDto>>()
-                    .filter { it.languageCode == lang && (showLocked || it.available) }
-                    .map { it.toSChapter() }
-                    .sortedByDescending { it.chapter_number }
-            } else {
-                chapters
-            }
-        }
-        SMangaUpdate(details.await(), chapterList.await())
+
+        return SMangaUpdate(
+            manga = { if (fetchDetails) client.get("$baseUrl/api/series/$slug", Fetch.XHR).parseAs<SeriesDto>().toSManga(lang) else manga },
+            chapters = {
+                if (fetchChapters) {
+                    val showLocked = preferences.getBoolean(SHOW_LOCKED, false)
+                    client.get("$baseUrl/api/series/$slug/chapters", Fetch.XHR)
+                        .parseAs<List<ChapterEntryDto>>()
+                        .filter { it.languageCode == lang && (showLocked || it.available) }
+                        .map { it.toSChapter() }
+                        .sortedByDescending { it.chapterNumber }
+                } else {
+                    chapters
+                }
+            },
+        )
     }
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {

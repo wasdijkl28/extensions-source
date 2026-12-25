@@ -1,49 +1,42 @@
 package eu.kanade.tachiyomi.extension.ja.comicfuz
 
+import androidx.preference.PreferenceScreen
+import androidx.preference.SwitchPreferenceCompat
+import eu.kanade.tachiyomi.network.HttpException
+import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.post
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.firstInstance
+import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAsProto
 import keiyoushi.utils.toRequestBodyProto
 import kotlinx.serialization.json.JsonElement
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
-import okio.IOException
 
 @Source
-abstract class ComicFuz : KeiSource() {
+abstract class ComicFuz :
+    KeiSource(),
+    ConfigurableSource {
+    private val preferences by getPreferencesLazy()
     private val domain get() = baseUrl.toHttpUrl().host
     private val apiUrl get() = "https://api.$domain/v1"
     private val cdnUrl get() = "https://img.$domain"
 
     override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = addInterceptor(ImageInterceptor)
-        .addNetworkInterceptor { chain ->
-            val response = chain.proceed(chain.request())
 
-            if (!response.isSuccessful) {
-                val exception = when (response.code) {
-                    401 -> "Unauthorized"
-                    402 -> "Payment Required"
-                    else -> "HTTP error ${response.code}"
-                }
+    override suspend fun getPopularMangaList(page: Int): MangasPage = getSearchMangaList(page, "", getFilterList())
 
-                throw IOException(exception)
-            }
-
-            return@addNetworkInterceptor response
-        }
-
-    override suspend fun getPopularManga(page: Int): MangasPage = getSearchMangaList(page, "", getFilterList())
-
-    override suspend fun getLatestUpdates(page: Int): MangasPage {
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
         val payload = DayOfWeekRequest(
             deviceInfo = DeviceInfo(
                 deviceType = DeviceType.BROWSER,
@@ -97,67 +90,88 @@ abstract class ComicFuz : KeiSource() {
 
     override fun getFilterList(data: JsonElement?) = getFilters()
 
-    override fun getMangaUrl(manga: SManga): String = "$baseUrl${manga.url}"
-
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val payload = MangaDetailsRequest(
-            deviceInfo = DeviceInfo(
-                deviceType = DeviceType.BROWSER,
-            ),
-            mangaId = manga.url.substringAfterLast("/").toInt(),
-        ).toRequestBodyProto()
-
-        val data = client.post("$apiUrl/manga_detail", Fetch.XHR, payload).parseAsProto<MangaDetailsResponse>()
+        val data = getMangaDetails(manga.url.substringAfterLast("/").toInt())
+        val hideLocked = preferences.getBoolean(HIDE_LOCKED_PREF_KEY, true)
         val chapterList = data.chapterGroups.flatMap { group ->
-            group.chapters.map { chapter ->
-                chapter.toSChapter()
-            }
+            group.chapters
+                .filter { !hideLocked || !it.isLocked }
+                .map { it.toSChapter() }
         }
 
         return SMangaUpdate(data.toSManga(cdnUrl), chapterList)
     }
 
-    override fun getChapterUrl(chapter: SChapter): String = "$baseUrl${chapter.url}"
+    override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
+        if (url.host != domain) return null
+        val segments = url.pathSegments
+        if (segments.size != 2 || segments[0] != "manga") return null
+        val id = segments[1].toIntOrNull() ?: return null
 
-    override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val payload = MangaViewerRequest(
+        return getMangaDetails(id).toSManga(cdnUrl).apply { initialized = true }
+    }
+
+    private suspend fun getMangaDetails(mangaId: Int): MangaDetailsResponse {
+        val payload = MangaDetailsRequest(
             deviceInfo = DeviceInfo(
                 deviceType = DeviceType.BROWSER,
             ),
-            chapterId = chapter.url.substringAfterLast("/").toInt(),
+            mangaId = mangaId,
+        ).toRequestBodyProto()
+
+        return client.post("$apiUrl/manga_detail", Fetch.XHR, payload).parseAsProto<MangaDetailsResponse>()
+    }
+
+    override suspend fun getPageList(chapter: SChapter): List<Page> {
+        val payload = WebMangaViewerRequest(
+            deviceInfo = DeviceInfo(
+                deviceType = DeviceType.BROWSER,
+            ),
             useTicket = false,
             consumePoint = UserPoint(
                 event = 0,
                 paid = 0,
             ),
-            viewerMode = ViewerMode(
-                imageQuality = ImageQuality.HIGH,
-            ),
+            chapterId = chapter.url.substringAfterLast("/").toInt(),
         ).toRequestBodyProto()
 
-        val data = client.post("$apiUrl/manga_viewer", Fetch.XHR, payload).parseAsProto<MangaViewerResponse>()
+        val data = client.post("$apiUrl/web_manga_viewer_2", Fetch.XHR, payload, ensureSuccess = false).use { response ->
+            // Locked chapter
+            if (response.code == 401 || response.code == 402) return emptyList()
+            if (!response.isSuccessful) throw HttpException(response.code)
+            response.parseAsProto<WebMangaViewerResponse>()
+        }
 
-        val pages = data.pages
-            .filter { it.image?.isExtraPage == false }
+        val pages = data.viewerData.pages
             .mapNotNull { it.image }
+            .filterNot { it.isExtraPage }
 
         return pages.mapIndexed { idx, page ->
-            Page(
-                index = idx,
-                imageUrl = if (page.encryptionKey.isEmpty() && page.iv.isEmpty()) {
-                    cdnUrl + page.imageUrl
-                } else {
-                    "$cdnUrl${page.imageUrl}".toHttpUrl().newBuilder()
-                        .addQueryParameter("key", page.encryptionKey)
-                        .addQueryParameter("iv", page.iv)
-                        .toString()
-                },
-            )
+            val imageUrl = "$cdnUrl${page.imageUrl}".toHttpUrl().newBuilder().apply {
+                if (page.encryptionKey.isNotEmpty() || page.iv.isNotEmpty()) {
+                    addQueryParameter("key", page.encryptionKey)
+                    addQueryParameter("iv", page.iv)
+                }
+            }.toString()
+
+            Page(index = idx, imageUrl = imageUrl)
         }
+    }
+
+    override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        SwitchPreferenceCompat(screen.context).apply {
+            key = HIDE_LOCKED_PREF_KEY
+            title = "Hide Locked Chapters"
+            setDefaultValue(true)
+        }.also(screen::addPreference)
+    }
+
+    companion object {
+        private const val HIDE_LOCKED_PREF_KEY = "hide_locked"
     }
 }

@@ -7,11 +7,6 @@ import androidx.preference.SwitchPreferenceCompat
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.addCookie
@@ -19,6 +14,11 @@ import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.aesDecryptWithPrependedIv
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.firstInstance
@@ -68,22 +68,24 @@ abstract class ManwaManhua :
         val urls = ENCODED_URL_REGEX.findAll(client.get(ADDRESS_PAGE, Fetch.DOCUMENT).body.string())
             .map { String(Base64.decode(it.groupValues[1], Base64.DEFAULT)) }
             .distinct()
-        val live = urls.firstOrNull { url ->
-            val check = withTimeoutOrNull(3.seconds) {
+        val live = urls.firstNotNullOfOrNull { url ->
+            withTimeoutOrNull(3.seconds) {
                 try {
-                    client.get("$url/check", Fetch.XHR.from(ADDRESS_PAGE), ensureSuccess = false).body.string()
+                    val response = client.get("$url/check", Fetch.XHR.from(ADDRESS_PAGE), ensureSuccess = false)
+                    // Listed domains can redirect to the current one, which would turn the API's POST requests into GET
+                    val host = response.request.url.host
+                    if ("mw" in response.body.string()) "https://$host" else null
                 } catch (_: IOException) {
                     null
                 }
             }
-            check?.contains("mw") == true
         }
         return listOfNotNull(live)
     }
 
-    override suspend fun getPopularManga(page: Int): MangasPage = getSearchMangaList(page, "", SortFilter.POPULAR)
+    override suspend fun getPopularMangaList(page: Int): MangasPage = getSearchMangaList(page, "", SortFilter.POPULAR)
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = getSearchMangaList(page, "", SortFilter.LATEST)
+    override suspend fun getLatestMangaList(page: Int): MangasPage = getSearchMangaList(page, "", SortFilter.LATEST)
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         if (query.isNotBlank()) {
@@ -123,16 +125,15 @@ abstract class ManwaManhua :
         return comicDetails(id.toString())
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
-        val details = async { if (fetchDetails) comicDetails(manga.url) else manga }
-        val chapterList = async { if (fetchChapters) chapterList(manga) else chapters }
-        SMangaUpdate(details.await(), chapterList.await())
-    }
+    ): SMangaUpdate = SMangaUpdate(
+        manga = { if (fetchDetails) comicDetails(manga.url) else manga },
+        chapters = { if (fetchChapters) chapterList(manga) else chapters },
+    )
 
     private suspend fun comicDetails(id: String): SManga = client.get("$baseUrl/api/comic/$id", Fetch.XHR.from("/comic/$id"))
         .parseAs<ResponseDto<ComicDto>>().data.toSManga()
@@ -143,11 +144,11 @@ abstract class ManwaManhua :
             .sortedWith(compareByDescending<ChapterDto> { it.sortId }.thenByDescending { it.id })
             .map { it.toSChapter() }
         if (!preferences.getBoolean(PREF_DEDUPE, false)) return list
-        val names = list.filter { it.scanlator == null }.flatMapTo(HashSet()) { listOf(it.name, it.name.replace(TRAILING_NOTE_REGEX, "")) }
-        return list.filterNot { it.scanlator == TAIWAN_EDITION && it.name.replace(TAIWAN_SUFFIX_REGEX, "") in names }
+        val names = list.filter { it.scanlators.isEmpty() }.flatMapTo(HashSet()) { listOf(it.name, it.name.replace(TRAILING_NOTE_REGEX, "")) }
+        return list.filterNot { TAIWAN_EDITION in it.scanlators && it.name.replace(TAIWAN_SUFFIX_REGEX, "") in names }
     }
 
-    override suspend fun fetchRelatedMangaList(manga: SManga): List<SManga> = client.get("$baseUrl/api/comic/${manga.url}/recommends", Fetch.XHR.from(getMangaUrl(manga)))
+    override suspend fun getRelatedMangaList(manga: SManga): List<SManga> = client.get("$baseUrl/api/comic/${manga.url}/recommends", Fetch.XHR.from(getMangaUrl(manga)))
         .parseAs<List<ComicItemDto>>()
         .map { it.toSManga() }
 
@@ -218,7 +219,7 @@ abstract class ManwaManhua :
 
         // Domains the site's address page links to
         private val MIRROR_HOSTS = setOf(
-            "manwadz.cc", "manwads.cc", "manwabb.cc", "manwacn.cc", "manwarr.cc",
+            "manwacx.cc", "manwadz.cc", "manwads.cc", "manwabb.cc", "manwacn.cc", "manwarr.cc",
             "manwaxu.cc", "manwayy.cc", "manwazz.cc", "mwmwbu.cc", "mwmwff.cc",
         )
 

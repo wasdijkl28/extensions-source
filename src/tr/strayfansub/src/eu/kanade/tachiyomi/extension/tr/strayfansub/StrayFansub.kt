@@ -1,12 +1,14 @@
 package eu.kanade.tachiyomi.extension.tr.strayfansub
 
 import eu.kanade.tachiyomi.multisrc.mangathemesia.MangaThemesia
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
 import keiyoushi.annotation.Source
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
 
 @Source
 abstract class StrayFansub : MangaThemesia() {
+    override val datePattern = "d MMMM yyyy"
+
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val pageList = super.getPageList(chapter)
         if (

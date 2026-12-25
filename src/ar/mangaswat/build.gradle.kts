@@ -6,9 +6,8 @@ plugins {
 
 keiyoushi {
     name = "MangaSwat"
-    versionCode = 62
+    versionCode = 65
     contentWarning = ContentWarning.SAFE
-    libVersion = "1.6"
 
     source {
         lang = "ar"
@@ -16,5 +15,10 @@ keiyoushi {
         baseUrl {
             custom("https://meshmanga.com")
         }
+    }
+
+    deeplink {
+        path("/series/..*")
+        path("/chapter/..*")
     }
 }

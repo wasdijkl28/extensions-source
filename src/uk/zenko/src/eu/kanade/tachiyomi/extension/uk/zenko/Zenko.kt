@@ -6,20 +6,18 @@ import androidx.preference.MultiSelectListPreference
 import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -42,10 +40,10 @@ abstract class Zenko :
     }
 
     // ============================== Popular ===============================
-    override suspend fun getPopularManga(page: Int): MangasPage = makeCatalogRequest(page, "viewsCount")
+    override suspend fun getPopularMangaList(page: Int): MangasPage = makeCatalogRequest(page, "viewsCount")
 
     // =============================== Latest ===============================
-    override suspend fun getLatestUpdates(page: Int): MangasPage = makeCatalogRequest(page, "lastChapterCreatedAt")
+    override suspend fun getLatestMangaList(page: Int): MangasPage = makeCatalogRequest(page, "lastChapterCreatedAt")
 
     // =============================== Search ===============================
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
@@ -131,52 +129,51 @@ abstract class Zenko :
                 this.url = "/titles/$mangaId"
             }
 
-            return getMangaUpdate(tmpManga, emptyList(), fetchDetails = true, fetchChapters = false).manga
+            return getMangaUpdate(tmpManga, emptyList(), fetchDetails = true, fetchChapters = false).manga()
         }
 
         return null
     }
 
     // =========================== Manga Details ============================
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
+    ): SMangaUpdate {
         val mangaId = manga.url.substringAfter("titles/")
 
-        val mangaAsync = async {
-            if (fetchDetails) {
-                val lang = isEng()
-                val url = "$apiUrl/titles/$mangaId"
-                val data = client.get(url, Fetch.XHR).use { it.parseAs<MangaDetailsResponse>() }
-                data.toSManga(lang, imgUrl)
-            } else {
-                manga
-            }
-        }
-
-        val chaptersAsync = async {
-            if (fetchChapters) {
-                val chaptersUrl = "$apiUrl/titles/$mangaId/chapters"
-                val data = client.get(chaptersUrl, Fetch.XHR).use { it.parseAs<List<ChapterResponseItem>>() }
-                data.sortedByDescending { item ->
-                    val id = StringProcessor.generateId(item.name)
-                    if (id > 0) id else item.id.toDouble()
-                }.map { it.toSChapter() }
-            } else {
-                chapters
-            }
-        }
-
-        SMangaUpdate(mangaAsync.await(), chaptersAsync.await())
+        return SMangaUpdate(
+            manga = {
+                if (fetchDetails) {
+                    val lang = isEng()
+                    val url = "$apiUrl/titles/$mangaId"
+                    val data = client.get(url, Fetch.XHR).use { it.parseAs<MangaDetailsResponse>() }
+                    data.toSManga(lang, imgUrl)
+                } else {
+                    manga
+                }
+            },
+            chapters = {
+                if (fetchChapters) {
+                    val chaptersUrl = "$apiUrl/titles/$mangaId/chapters"
+                    val data = client.get(chaptersUrl, Fetch.XHR).use { it.parseAs<List<ChapterResponseItem>>() }
+                    data.sortedByDescending { item ->
+                        val id = StringProcessor.generateId(item.name)
+                        if (id > 0) id else item.id.toDouble()
+                    }.map { it.toSChapter() }
+                } else {
+                    chapters
+                }
+            },
+        )
     }
 
     // =========================== Related Manga (Komikku) ============================
     override val supportsRelatedMangas: Boolean = true
 
-    override suspend fun fetchRelatedMangaList(manga: SManga): List<SManga> {
+    override suspend fun getRelatedMangaList(manga: SManga): List<SManga> {
         val mangaId = manga.url.substringAfter("titles/")
         val url = "$apiUrl/titles/$mangaId/similar"
         val data = client.get(url, Fetch.XHR).use { it.parseAs<List<SearchDetailsResponse>>() }

@@ -6,9 +6,8 @@ plugins {
 
 keiyoushi {
     name = "Nexus Mangás"
-    versionCode = 2
+    versionCode = 4
     contentWarning = ContentWarning.MIXED
-    libVersion = "1.6"
 
     source {
         lang = "pt-BR"

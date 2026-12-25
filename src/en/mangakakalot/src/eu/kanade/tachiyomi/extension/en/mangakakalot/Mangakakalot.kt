@@ -1,9 +1,9 @@
 package eu.kanade.tachiyomi.extension.en.mangakakalot
 
 import eu.kanade.tachiyomi.multisrc.mangabox.MangaBox
-import eu.kanade.tachiyomi.source.model.SManga
 import keiyoushi.annotation.Source
 import keiyoushi.network.rateLimit
+import keiyoushi.source.model.SManga
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import java.util.Locale
@@ -11,6 +11,11 @@ import kotlin.time.Duration.Companion.seconds
 
 @Source
 abstract class Mangakakalot : MangaBox() {
+
+    override val mirrorLegacyMap = mapOf(
+        "https://www.mangagoku.com" to false,
+        "https://www.mangakakalove.com" to true,
+    )
 
     /* ================================
      * Slug Utilities

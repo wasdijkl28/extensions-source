@@ -2,10 +2,10 @@ package eu.kanade.tachiyomi.extension.en.aquamanga
 
 import eu.kanade.tachiyomi.multisrc.madara.MadaraNoAjax
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
+import keiyoushi.source.model.MangasPage
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.parseAs
@@ -17,8 +17,8 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 abstract class AquaManga : MadaraNoAjax() {
     override val supportsPostId = false
 
-    override fun archiveSelector() = ".aqua-archive-card"
-    override val archiveUrlSelector = ".aqua-archive-card__title a"
+    override fun archiveSelector() = ".aqua-manga-card"
+    override val archiveUrlSelector = ".aqua-manga-card__title a"
     override fun nextPageSelector() = "a.next"
     override val searchQueryParameter = "search"
     override val filterGenresSelector = "div.aqua-genre-pills"
@@ -70,10 +70,11 @@ abstract class AquaManga : MadaraNoAjax() {
     override val mangaDetailsSelectorTitle = ".aqua-series-info__title"
     override val mangaDetailsSelectorThumbnail = ".aqua-series-cover__img"
     override val mangaDetailsSelectorDescription = ".aqua-series-synopsis"
-    override val mangaDetailsSelectorStatus = ".aqua-series-meta__status"
+    override val mangaDetailsSelectorStatus = ".aqua-sp-status"
     override val mangaDetailsSelectorGenre = ".aqua-series-genre-pill"
-    override val mangaDetailsSelectorAuthor = ".aqua-series-info__creator-value a"
-    override val mangaDetailsSelectorArtist = ".aqua-series-info__creator-value a"
+    override val mangaDetailsSelectorAuthor = ".aqua-sp-fact a[href*=/manga-author/]"
+    override val mangaDetailsSelectorArtist = ".aqua-sp-fact a[href*=/manga-artist/]"
+    override val seriesTypeSelector = ".aqua-sp-tag"
 
     override fun chapterListSelector() = ".aqua-ch-item"
 

@@ -1,14 +1,14 @@
 package eu.kanade.tachiyomi.multisrc.mangaworld
 
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.tryParseDate
 import kotlinx.serialization.json.JsonElement
@@ -33,21 +33,21 @@ abstract class MangaWorld : KeiSource() {
 
     override fun OkHttpClient.Builder.configureClient() = addInterceptor(CookieRedirectInterceptor(network.client))
 
-    override suspend fun getPopularManga(page: Int) = parseMangasPage(client.get("$baseUrl/archive?sort=most_read&page=$page", Fetch.DOCUMENT).asJsoup())
+    override suspend fun getPopularMangaList(page: Int) = parseMangasPage(client.get("$baseUrl/archive?sort=most_read&page=$page", Fetch.DOCUMENT).asJsoup())
 
-    override suspend fun getLatestUpdates(page: Int) = parseMangasPage(client.get("$baseUrl/?page=$page", Fetch.DOCUMENT).asJsoup())
+    override suspend fun getLatestMangaList(page: Int) = parseMangasPage(client.get("$baseUrl/?page=$page", Fetch.DOCUMENT).asJsoup())
 
-    private fun searchMangaFromElement(element: Element): SManga = SManga.create().apply {
-        thumbnail_url = element.selectFirst("a.thumb img")?.attr("abs:src")
-        element.selectFirst("a")?.let {
+    protected open fun searchMangaFromElement(element: Element): SManga = SManga.create().apply {
+        thumbnailUrl = element.selectFirst(".card-cover img")?.attr("abs:src")
+        element.selectFirst(".card-title a")!!.let {
             setUrlWithoutDomain(it.attr("abs:href").removeSuffix("/"))
-            title = it.attr("title")
+            title = it.attr("title").ifBlank { it.text() }
         }
     }
 
-    private fun parseMangasPage(document: Document): MangasPage {
-        val mangas = document.select("div.comics-grid .entry").map { searchMangaFromElement(it) }
-        val hasNextPage = mangas.size == 16
+    protected open fun parseMangasPage(document: Document): MangasPage {
+        val mangas = document.select(".archive-grid .archive-card, article.card").map { searchMangaFromElement(it) }
+        val hasNextPage = document.selectFirst(".pager a[rel=next]") != null
         return MangasPage(mangas, hasNextPage)
     }
 
@@ -93,63 +93,69 @@ abstract class MangaWorld : KeiSource() {
 
         val mangaUrl = url.pathSegments.take(3).joinToString("/", prefix = "/")
         val document = client.get(baseUrl + mangaUrl, Fetch.DOCUMENT).asJsoup()
-        return mangaDetailsParse(document).apply {
-            this.url = mangaUrl
-            title = document.selectFirst("div.comic-info h1")!!.text()
-        }
+        return mangaDetailsParse(document).apply { this.url = mangaUrl }
     }
 
     // details and chapters come from the same page
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
         val document = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
-        val details = mangaDetailsParse(document).apply { title = manga.title }
+        val details = mangaDetailsParse(document)
         return SMangaUpdate(details, chapterListParse(document))
     }
 
-    private fun mangaDetailsParse(document: Document): SManga {
-        val infoElement = document.selectFirst("div.comic-info")
+    protected open fun mangaDetailsParse(document: Document): SManga {
+        val infoElement = document.selectFirst(".manga-info")
             ?: throw Exception("Page not found")
 
         return SManga.create().apply {
-            author = infoElement.selectFirst("a[href*=/archive?author=]")?.text()
-            artist = infoElement.selectFirst("a[href*=/archive?artist=]")?.text() ?: ""
-            thumbnail_url = infoElement.selectFirst(".thumb > img")?.attr("abs:src")
+            title = infoElement.selectFirst("h1.manga-title")?.text() ?: ""
+            author = infoElement.selectFirst(".manga-facts a[href*='author=']")?.text()
+            artist = infoElement.selectFirst(".manga-facts a[href*='artist=']")?.text() ?: ""
+            thumbnailUrl = document.selectFirst(".manga-cover img")?.attr("abs:src")
 
             description = buildString {
-                append(document.select("div#noidungm").text())
-                val otherTitle = document.selectFirst("div.meta-data > div")?.text()
+                infoElement.selectFirst("a[href*='year=']")?.let {
+                    append("Anno di uscita: ${it.text()}")
+                    append("\n\n")
+                }
+
+                append(document.select(".manga-plot").text())
+
+                val otherTitle = infoElement.selectFirst(".manga-alt")?.text()
                 if (!otherTitle.isNullOrEmpty() && otherTitle.contains("Titoli alternativi")) {
                     append("\n\n").append(otherTitle)
                 }
             }
 
-            genre = infoElement.select("div.meta-data a.badge").joinToString { it.text() }
+            genres = listOf("a[href*='type=']", ".hero-chips a").flatMap {
+                infoElement.select(it)
+            }.map { it.text() }
 
-            val statusText = infoElement.selectFirst("a[href*=/archive?status=]")?.text()
+            val statusText = infoElement.selectFirst(".manga-facts a[href*='status=']")?.text()
             status = parseStatus(statusText)
         }
     }
 
     protected fun parseStatus(status: String?) = when (status?.lowercase()) {
-        "in corso" -> SManga.ONGOING
-        "finito" -> SManga.COMPLETED
-        "in pausa" -> SManga.ON_HIATUS
-        "cancellato" -> SManga.CANCELLED
-        else -> SManga.UNKNOWN
+        "in corso" -> SManga.Status.ONGOING
+        "finito" -> SManga.Status.COMPLETED
+        "in pausa" -> SManga.Status.ON_HIATUS
+        "cancellato" -> SManga.Status.CANCELLED
+        else -> SManga.Status.UNKNOWN
     }
 
-    private fun chapterListParse(document: Document): List<SChapter> = document.select(".chapters-wrapper .chapter").map { element ->
+    protected open fun chapterListParse(document: Document): List<SChapter> = document.select(".volume-list .ch-row").map { element ->
         SChapter.create().apply {
-            val urlElement = element.selectFirst("a.chap") ?: throw Exception("Url not found")
+            val urlElement = element.selectFirst("a.ch") ?: throw Exception("Url not found")
             setUrlWithoutDomain(fixChapterUrl(urlElement.attr("abs:href")))
-            name = element.selectFirst("span.d-inline-block")?.text() ?: ""
-            date_upload = parseChapterDate(element.select(".chap-date").last()?.text())
-            parseChapterNumber(name)?.let { chapter_number = it }
+            name = element.selectFirst(".ch-name")?.text() ?: ""
+            dateUpload = parseChapterDate(element.select(".ch-date").last()?.text())
+            parseChapterNumber(name)?.let { chapterNumber = it }
         }
     }
 
@@ -160,6 +166,7 @@ abstract class MangaWorld : KeiSource() {
             params.contains("style=list") -> url
             params.contains("style=pages") -> url.replace("style=pages", "style=list")
             params.isEmpty() -> "$url?style=list"
+
             else -> "$url&style=list"
         }
     }
@@ -170,7 +177,7 @@ abstract class MangaWorld : KeiSource() {
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val document = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
-        return document.select("div#page img.page-image").mapIndexed { index, it ->
+        return document.select("img.reader-page").mapIndexed { index, it ->
             Page(index, imageUrl = it.attr("abs:src"))
         }
     }

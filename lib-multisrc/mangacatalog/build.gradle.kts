@@ -3,6 +3,10 @@ plugins {
 }
 
 keiyoushi {
-    baseVersionCode = 1
-    libVersion = "1.6"
+    baseVersionCode = 3
+
+    deeplink {
+        path("/manga/..*")
+        path("/series/..*")
+    }
 }

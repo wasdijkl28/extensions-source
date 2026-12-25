@@ -1,35 +1,38 @@
 package eu.kanade.tachiyomi.extension.ru.mangapoisk
 
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.utils.MarkdownDescription
 import keiyoushi.utils.asJsoup
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
+import keiyoushi.utils.parseCount
+import keiyoushi.utils.tryParseDate
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Response
 import org.jsoup.nodes.Element
-import java.time.LocalDate
-import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.minutes
 
 @Source
 abstract class MangaPoisk : KeiSource() {
     // ============================== Popular ===============================
-    override suspend fun getPopularManga(page: Int): MangasPage = makeCatalogRequest(page, "popular")
+    override suspend fun getPopularMangaList(page: Int): MangasPage = makeCatalogRequest(page, "popular")
 
     // ============================== Latest ===============================
-    override suspend fun getLatestUpdates(page: Int): MangasPage = makeCatalogRequest(page, "-last_chapter_at")
+    override suspend fun getLatestMangaList(page: Int): MangasPage = makeCatalogRequest(page, "-last_chapter_at")
 
     // ============================== Search ===============================
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
@@ -99,7 +102,7 @@ abstract class MangaPoisk : KeiSource() {
             }.substringBefore("/")
 
             SManga.create().apply {
-                thumbnail_url = element.selectFirst("a > img")?.imgAttr() ?: ""
+                thumbnailUrl = element.selectFirst("a > img")?.imgAttr() ?: ""
                 setUrlWithoutDomain(urlElement.attr("href"))
                 title = titleParsed
             }
@@ -110,69 +113,79 @@ abstract class MangaPoisk : KeiSource() {
 
     // =========================== Deeplink ============================
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
-        if (url.host == baseUrl.toHttpUrl().host && url.pathSegments[0] == "manga") {
-            val tmpManga = SManga.create().apply {
-                this.url = url.encodedPath
-            }
-            return getMangaUpdate(tmpManga, emptyList(), fetchDetails = true, fetchChapters = false).manga
-        }
-        return null
+        if (url.host != baseUrl.toHttpUrl().host || url.pathSegments[0] != "manga") return null
+        // Chapter pages are /manga/<slug>/chapter/<number>
+        val slug = url.pathSegments.getOrNull(1)?.takeIf { it.isNotEmpty() } ?: return null
+        val manga = SManga(url = "/manga/$slug", title = "")
+        return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga()
     }
 
     // =========================== Manga Details ============================
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
+    ): SMangaUpdate {
         val mangaSlug = manga.url
-        val mangaAsync = async {
-            if (fetchDetails) {
-                val requestUrl = "$baseUrl${manga.url}"
-                val document = client.get(requestUrl, Fetch.DOCUMENT).use { it.asJsoup() }
-                val infoElement = document.selectFirst("div.card:has(header)") ?: throw Exception("Не получилось найти информацию о манге")
 
-                SManga.create().apply {
-                    url = mangaSlug
-                    title = infoElement.selectFirst(".text-base span")?.text() ?: ""
-                    genre = infoElement.select("span:contains(Жанр:) a").joinToString { it.text() }
-                    description = infoElement.select(".manga-description").text()
-                    status = parseStatus(infoElement.selectFirst("span:contains(Статус:)")?.text() ?: "")
-                    thumbnail_url = infoElement.selectFirst("img.w-full")?.attr("abs:src")
+        return SMangaUpdate(
+            manga = {
+                if (fetchDetails) {
+                    val requestUrl = "$baseUrl${manga.url}"
+                    val document = client.get(requestUrl, Fetch.DOCUMENT).use { it.asJsoup() }
+                    val infoElement = document.selectFirst("div.card:has(header)") ?: throw Exception("Не получилось найти информацию о манге")
+
+                    SManga.create().apply {
+                        url = mangaSlug
+                        title = infoElement.selectFirst(".text-base span")!!.text()
+                        genres = infoElement.select("span:contains(Жанр:) a").map { it.text() }
+                        altTitles = listOfNotNull(
+                            infoElement.selectFirst(".text-base span + span")?.text(),
+                            infoElement.selectFirst("h2")?.text(),
+                        ).flatMap { it.split("/") }
+                        rating = SManga.Rating.of(
+                            infoElement.selectFirst("b:has(+ small:contains(голосов))")?.text()?.toDoubleOrNull()?.takeIf { it > 0 },
+                            5,
+                            infoElement.selectFirst("small:contains(голосов) span")?.text()?.parseCount(),
+                        )
+                        extraInfo = listOf(SManga.ExtraInfo("Год", infoElement.selectFirst("a[href^=/year/]")?.text()))
+                        description = MarkdownDescription.Builder()
+                            .description(infoElement.selectFirst(".manga-description"))
+                            .build()
+                        status = parseStatus(infoElement.selectFirst("span:contains(Статус:)")?.text() ?: "")
+                        thumbnailUrl = infoElement.selectFirst("img.w-full")?.attr("abs:src")
+                    }
+                } else {
+                    manga
                 }
-            } else {
-                manga
-            }
-        }
+            },
+            chapters = {
+                if (fetchChapters) {
+                    val document = client.get("${baseUrl}$mangaSlug?tab=chapters", Fetch.DOCUMENT).use { it.asJsoup() }
+                    if (document.selectFirst(".text-md:contains(Главы удалены по требованию правообладателя)") != null) {
+                        throw Exception("Лицензировано - Нет глав")
+                    }
 
-        val chaptersAsync = async {
-            if (fetchChapters) {
-                val document = client.get("${baseUrl}$mangaSlug?tab=chapters", Fetch.DOCUMENT).use { it.asJsoup() }
-                if (document.selectFirst(".text-md:contains(Главы удалены по требованию правообладателя)") != null) {
-                    throw Exception("Лицензировано - Нет глав")
+                    val firstPageDocument = client.get("${baseUrl}$mangaSlug/chaptersList", Fetch.DOCUMENT).use { it.asJsoup() }
+                    val chaptersList = mutableListOf<SChapter>()
+
+                    chaptersList.addAll(firstPageDocument.select(".chapter-item").mapNotNull { chapterFromElement(it) })
+
+                    val lastPage = firstPageDocument.select("li.page-item")
+                        .mapNotNull { it.text().toIntOrNull() }
+                        .maxOrNull() ?: 1
+
+                    for (page in 2..lastPage) {
+                        val response = client.get("${baseUrl}$mangaSlug/chaptersList?page=$page", Fetch.DOCUMENT).use { it.asJsoup() }
+                        chaptersList.addAll(response.select(".chapter-item").mapNotNull { chapterFromElement(it) })
+                    }
+                    chaptersList
+                } else {
+                    chapters
                 }
-
-                val firstPageDocument = client.get("${baseUrl}$mangaSlug/chaptersList", Fetch.DOCUMENT).use { it.asJsoup() }
-                val chaptersList = mutableListOf<SChapter>()
-
-                chaptersList.addAll(firstPageDocument.select(".chapter-item").mapNotNull { chapterFromElement(it) })
-
-                val lastPage = firstPageDocument.select("li.page-item")
-                    .mapNotNull { it.text().toIntOrNull() }
-                    .maxOrNull() ?: 1
-
-                for (page in 2..lastPage) {
-                    val response = client.get("${baseUrl}$mangaSlug/chaptersList?page=$page", Fetch.DOCUMENT).use { it.asJsoup() }
-                    chaptersList.addAll(response.select(".chapter-item").mapNotNull { chapterFromElement(it) })
-                }
-                chaptersList
-            } else {
-                chapters
-            }
-        }
-
-        SMangaUpdate(mangaAsync.await(), chaptersAsync.await())
+            },
+        )
     }
 
     // =========================== Chapters ============================
@@ -183,8 +196,8 @@ abstract class MangaPoisk : KeiSource() {
         return SChapter.create().apply {
             setUrlWithoutDomain(urlElement.attr("href"))
             name = urlElement.text()
-            chapter_number = chapterRegex.find(title)?.groupValues?.get(1)?.toFloat() ?: -1F
-            date_upload = element.selectFirst("span.chapter-date")?.text()?.let { parseDate(it) } ?: 0L
+            chapterNumber = chapterRegex.find(title)?.groupValues?.get(1)?.toFloat() ?: -1F
+            dateUpload = element.selectFirst("span.chapter-date")?.text()?.let { parseDate(it) } ?: 0L
         }
     }
 
@@ -212,26 +225,24 @@ abstract class MangaPoisk : KeiSource() {
         else -> absUrl("src")
     }
 
-    private fun parseStatus(status: String): Int = when {
-        status.contains("Завершена") -> SManga.COMPLETED
-        status.contains("Выпускается") -> SManga.ONGOING
-        else -> SManga.UNKNOWN
+    private fun parseStatus(status: String): SManga.Status = when {
+        status.contains("Завершена") -> SManga.Status.COMPLETED
+        status.contains("Выпускается") -> SManga.Status.ONGOING
+        else -> SManga.Status.UNKNOWN
     }
 
     private fun parseDate(dateStr: String): Long {
         val amount = dateStr.substringBefore(" ").toLongOrNull()
         return when {
-            amount != null && dateStr.contains("минут") -> System.currentTimeMillis() - amount * 60 * 1000
-            amount != null && dateStr.contains("час") -> System.currentTimeMillis() - amount * 60 * 60 * 1000
-            amount != null && (dateStr.contains("дня") || dateStr.contains("дней")) -> System.currentTimeMillis() - amount * 24 * 60 * 60 * 1000
-            else -> runCatching {
-                LocalDate.parse(dateStr, dateFormat).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
-            }.getOrDefault(0L)
+            amount != null && dateStr.contains("минут") -> (Clock.System.now() - amount.minutes).toEpochMilliseconds()
+            amount != null && dateStr.contains("час") -> (Clock.System.now() - amount.hours).toEpochMilliseconds()
+            amount != null && (dateStr.contains("день") || dateStr.contains("дня") || dateStr.contains("дней")) -> (Clock.System.now() - amount.days).toEpochMilliseconds()
+            else -> dateFormat.tryParseDate(dateStr)
         }
     }
 
     companion object {
         private val chapterRegex = Regex("""Глава\s(\d+)""", RegexOption.IGNORE_CASE)
-        private val dateFormat = DateTimeFormatter.ofPattern("dd MMMM yyyy", Locale.forLanguageTag("ru"))
+        private val dateFormat = DateTimeFormatter.ofPattern("d MMMM yyyy", Locale.forLanguageTag("ru"))
     }
 }

@@ -6,15 +6,18 @@ plugins {
 
 keiyoushi {
     name = "Ikigai Mangas"
-    versionCode = 44
+    versionCode = 47
     contentWarning = ContentWarning.MIXED
-    libVersion = "1.6"
 
     source {
         lang = "es"
         baseUrl {
-            custom("https://visorikigai.gettocaboca.com")
+            custom("https://visualikigai.cmpunjabrashancard.pk")
         }
         versionId = 2
+    }
+
+    deeplink {
+        path("/series/..*")
     }
 }

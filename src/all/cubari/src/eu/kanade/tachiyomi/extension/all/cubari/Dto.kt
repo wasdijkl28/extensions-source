@@ -1,6 +1,6 @@
 package eu.kanade.tachiyomi.extension.all.cubari
 
-import eu.kanade.tachiyomi.source.model.SManga
+import keiyoushi.source.model.SManga
 import keiyoushi.utils.string
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -61,16 +61,20 @@ private fun createManga(
     url: String,
 ) = SManga.create().apply {
     this.title = title
-    this.artist = artist ?: Cubari.ARTIST_FALLBACK
-    this.author = author ?: Cubari.AUTHOR_FALLBACK
-    this.description = description?.substringBefore("Tags: ") ?: Cubari.DESCRIPTION_FALLBACK
-    genre = description?.let {
-        if (it.contains("Tags: ")) {
-            it.substringAfter("Tags: ")
-        } else {
-            ""
-        }
-    } ?: ""
+    this.artist = artist
+    this.author = author
+    this.description = description?.substringBefore("Tags: ")?.replace(STATUS_REGEX, "")?.trim()?.ifEmpty { null }
+    genres = description?.takeIf { "Tags: " in it }?.substringAfter("Tags: ")?.substringBefore('\n')
+        ?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+    status = when (description?.let { STATUS_REGEX.find(it) }?.groupValues?.get(1)?.trim()?.lowercase()) {
+        "ongoing" -> SManga.Status.ONGOING
+        "completed" -> SManga.Status.COMPLETED
+        "cancelled" -> SManga.Status.CANCELLED
+        else -> SManga.Status.UNKNOWN
+    }
     this.url = url
-    thumbnail_url = cover ?: ""
+    thumbnailUrl = cover
 }
+
+// Status line some gists write next to the "Tags: " one
+private val STATUS_REGEX = Regex("""^Status: *(.+)$\R*""", RegexOption.MULTILINE)

@@ -6,19 +6,19 @@ plugins {
 
 keiyoushi {
     name = "Manwa Manhua"
-    versionCode = 0
+    versionCode = 2
     contentWarning = ContentWarning.MIXED
-    libVersion = "1.6"
 
     source {
         name = "漫蛙漫画"
         lang = "zh"
         baseUrl {
-            custom("https://manwadz.cc")
+            custom("https://manwacx.cc")
         }
     }
 
     deeplink {
+        host("manwacx.cc")
         host("manwadz.cc")
         host("manwads.cc")
         host("manwabb.cc")

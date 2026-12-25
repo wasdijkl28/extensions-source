@@ -5,16 +5,16 @@ import androidx.preference.SwitchPreferenceCompat
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.addCookie
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.boolean
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
@@ -26,7 +26,7 @@ import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import java.io.IOException
-import java.util.UUID.randomUUID
+import kotlin.uuid.Uuid
 
 @Source
 abstract class ReaderStore :
@@ -52,9 +52,9 @@ abstract class ReaderStore :
         }
     }
 
-    override suspend fun getPopularManga(page: Int) = getSearchMangaList(page, "", FilterList(SortFilter().apply { state = 1 }))
+    override suspend fun getPopularMangaList(page: Int) = getSearchMangaList(page, "", FilterList(SortFilter().apply { state = 1 }))
 
-    override suspend fun getLatestUpdates(page: Int) = getSearchMangaList(page, "", FilterList(SortFilter().apply { state = 2 }))
+    override suspend fun getLatestMangaList(page: Int) = getSearchMangaList(page, "", FilterList(SortFilter().apply { state = 2 }))
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val url = "$API_URL/search/detail/".toHttpUrl().newBuilder().apply {
@@ -92,7 +92,7 @@ abstract class ReaderStore :
 
     override fun getMangaUrl(manga: SManga): String = "$baseUrl/title/${manga.url}/"
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
@@ -144,7 +144,7 @@ abstract class ReaderStore :
 
     override suspend fun getPageList(chapter: SChapter): List<Page> = coroutineScope {
         val token = tokenResponse(chapter).token
-        val nmr = randomUUID().toString()
+        val nmr = Uuid.random().toString()
         val viewerHeaders = headersBuilder()
             .set(HEADER_NMR, nmr)
             .set(HEADER_TOKEN, token.authToken)

@@ -6,12 +6,11 @@ plugins {
 
 keiyoushi {
     name = "LuxManga"
-    versionCode = 1
+    versionCode = 4
     contentWarning = ContentWarning.SAFE
-    libVersion = "1.6"
 
     source {
-        baseUrl = "https://luxmanga.org"
+        baseUrl = "https://luxmanhwa.com"
         lang = "en"
         versionId = 2
     }

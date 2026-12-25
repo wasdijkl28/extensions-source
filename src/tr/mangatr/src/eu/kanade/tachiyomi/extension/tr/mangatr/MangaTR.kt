@@ -1,16 +1,6 @@
 package eu.kanade.tachiyomi.extension.tr.mangatr
 
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Canvas
-import android.graphics.Rect
-import android.util.Base64
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.fetch
@@ -18,62 +8,58 @@ import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
-import keiyoushi.utils.JSON_MEDIA_TYPE
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.source.model.getUrlWithoutDomain
+import keiyoushi.utils.MarkdownDescription
 import keiyoushi.utils.asJsoup
-import keiyoushi.utils.attrOrNull
 import keiyoushi.utils.parseAs
+import keiyoushi.utils.parseCount
+import keiyoushi.utils.runWebView
+import keiyoushi.utils.sha256
 import keiyoushi.utils.textOrNull
 import keiyoushi.utils.toJsonRequestBody
+import keiyoushi.utils.toJsonString
 import kotlinx.serialization.json.JsonElement
 import okhttp3.FormBody
-import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
-import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Request
 import okhttp3.Response
-import okhttp3.ResponseBody.Companion.asResponseBody
-import okio.Buffer
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
-import java.io.IOException
 import java.time.ZonedDateTime
 import java.time.temporal.ChronoUnit
 import java.util.Locale
+import java.util.UUID
+import kotlin.time.Clock
 
 @Source
 abstract class MangaTR : KeiSource() {
 
-    override fun Headers.Builder.configureHeaders() = add("Accept-Language", "en-US,en;q=0.5")
-
     override fun OkHttpClient.Builder.configureClient() = apply {
         addInterceptor(::verifyChallengeInterceptor)
-        addInterceptor(::scrambledImageInterceptor)
+        addInterceptor(ImageInterceptor())
         addInterceptor(DDoSGuardInterceptor(network.client))
+        rateLimit(10) { it.host == IMAGE_HOST }
         rateLimit(2)
     }
 
-    // The chapter list endpoint mislabels its response as Brotli; request an identity
-    // encoding so the shared decompression interceptor doesn't choke on it.
     private val ajaxHeaders get() = headersBuilder()
-        .add("X-Requested-With", "XMLHttpRequest")
-        .add("Accept-Encoding", "identity")
+        .set("X-Requested-With", "XMLHttpRequest")
         .build()
 
-    private var captchaUrl: String? = null
+    // The site reads sort_type the other way round for views and last_update: ASC is most viewed / newest first
+    override suspend fun getPopularMangaList(page: Int): MangasPage = getMangaList(page, "$baseUrl/manga-list-sayfala.html?sort=views&sort_type=ASC&page=$page&listType=pagination")
 
-    // ============================== Popular ==============================
-
-    override suspend fun getPopularManga(page: Int): MangasPage = getMangaList(page, "$baseUrl/manga-list-sayfala.html?sort=views&sort_type=DESC&page=$page&listType=pagination")
-
-    // ============================== Latest ===============================
-
-    override suspend fun getLatestUpdates(page: Int): MangasPage = getMangaList(page, "$baseUrl/manga-list-sayfala.html?sort=last_update&sort_type=DESC&page=$page&listType=pagination")
-
-    // ============================== Search ===============================
+    override suspend fun getLatestMangaList(page: Int): MangasPage = getMangaList(page, "$baseUrl/manga-list-sayfala.html?sort=last_update&sort_type=ASC&page=$page&listType=pagination")
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         if (query.isNotBlank()) {
@@ -81,19 +67,9 @@ abstract class MangaTR : KeiSource() {
                 .addQueryParameter("icerik", query)
                 .addQueryParameter("page", page.toString())
                 .build()
-            val document = client.get(url, Fetch.DOCUMENT).asJsoup()
-
-            val mangas = document.select("div.arama-card")
-                .filterNot { it.selectFirst(".arama-badge")?.text()?.lowercase(Locale.ROOT)?.isExcludedType() == true }
-                .map {
-                    SManga.create().apply {
-                        val link = it.selectFirst("a.arama-card__title")!!
-                        setUrlWithoutDomain(link.absUrl("href"))
-                        title = link.text()
-                        thumbnail_url = it.selectFirst("img.arama-card__cover")?.absUrl("src")
-                    }
-                }
-            return MangasPage(mangas, document.hasNextPage(page))
+            val cards = client.get(url, Fetch.DOCUMENT).asJsoup()
+            val mangas = cards.mangaCards("div.arama-card", ".arama-badge", "a.arama-card__title", "img.arama-card__cover")
+            return MangasPage(mangas, cards.hasNextPage(page))
         }
 
         val url = "$baseUrl/manga-list-sayfala.html".toHttpUrl().newBuilder()
@@ -117,23 +93,24 @@ abstract class MangaTR : KeiSource() {
     }
 
     private suspend fun getMangaList(page: Int, url: HttpUrl): MangasPage {
-        val document = client.get(url, Fetch.DOCUMENT).asJsoup()
-
-        val mangas = document.select("div.media-card")
-            .filterNot { it.selectFirst(".media-card__badge")?.text()?.lowercase(Locale.ROOT)?.isExcludedType() == true }
-            .map {
-                SManga.create().apply {
-                    val link = it.selectFirst("a.media-card__title")!!
-                    setUrlWithoutDomain(link.absUrl("href"))
-                    title = link.text()
-                    thumbnail_url = it.selectFirst("img.media-card__cover")?.absUrl("src")
-                }
-            }
-
-        return MangasPage(mangas, document.hasNextPage(page))
+        val cards = client.get(url, Fetch.DOCUMENT).asJsoup()
+        val mangas = cards.mangaCards("div.media-card", ".media-card__badge", "a.media-card__title", "img.media-card__cover")
+        return MangasPage(mangas, cards.hasNextPage(page))
     }
 
     private suspend fun getMangaList(page: Int, url: String) = getMangaList(page, url.toHttpUrl())
+
+    private fun Document.mangaCards(card: String, badge: String, title: String, cover: String): List<SManga> = select(card)
+        .filterNot { it.selectFirst(badge)?.text()?.lowercase(Locale.ROOT)?.isExcludedType() == true }
+        .mapNotNull { element ->
+            // Skips the nameless placeholder series ("manga-.html") the site keeps for misfiled uploads
+            val link = element.selectFirst(title)?.takeIf { it.text().isNotBlank() } ?: return@mapNotNull null
+            SManga(
+                url = link.absUrl("href").toHttpUrl().encodedPath,
+                title = link.text(),
+                thumbnailUrl = element.selectFirst(cover)?.absUrl("src"),
+            )
+        }
 
     private fun String.isExcludedType() = contains("novel") || contains("anime")
 
@@ -152,205 +129,174 @@ abstract class MangaTR : KeiSource() {
         ContentTypeFilter(),
     )
 
-    // ============================== Details ==============================
-
-    override fun getMangaUrl(manga: SManga): String = captchaUrl?.also { captchaUrl = null } ?: super.getMangaUrl(manga)
-
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
         if (url.host != baseUrl.toHttpUrl().host && url.host != "www.${baseUrl.toHttpUrl().host}") return null
-        val path = url.pathSegments.singleOrNull() ?: return null
+        val segment = url.pathSegments.singleOrNull() ?: return null
+        // A chapter link (id-1-read-<slug>-chapter-2.html) leads to its series page
+        val path = CHAPTER_URL_REGEX.matchEntire(segment)?.let { "manga-${it.groupValues[1]}.html" } ?: segment
         if (!path.startsWith("manga-") || !path.endsWith(".html")) return null
 
         val document = client.get("$baseUrl/$path", Fetch.DOCUMENT).asJsoup()
-        return document.mangaDetails().apply { this.url = "/$path" }
+        // The series list's address starts with "manga-" too
+        if (document.selectFirst("h1.bento-hero-title") == null) return null
+        return document.mangaDetails("/$path").apply { initialized = true }
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val document = client.get(baseUrl + manga.url, Fetch.DOCUMENT).asJsoup()
-        val details = document.mangaDetails()
-        val chapterList = if (fetchChapters) getChapterList(document) else chapters
-        return SMangaUpdate(details, chapterList)
+        val url = getMangaUrl(manga)
+        return SMangaUpdate(
+            manga = { client.get(url, Fetch.DOCUMENT).asJsoup().mangaDetails(manga.url) },
+            chapters = { if (fetchChapters) getChapterList(url.toHttpUrl()) else chapters },
+        )
     }
 
-    private fun Document.mangaDetails(): SManga = SManga.create().apply {
-        title = selectFirst("h1.bento-hero-title")!!.text()
-        thumbnail_url = selectFirst(".poster-card__image")?.absUrl("src")
-
-        val altNames = selectFirst("h1.bento-hero-title + div:not(.bento-hero-meta)")?.textOrNull()
-        description = buildString {
-            selectFirst("#manga-desc-content")?.wholeText()?.trim()?.let { append(it) }
-            if (altNames != null) {
-                if (isNotEmpty()) append("\n\n")
-                append("Alternatif İsimler: ").append(altNames)
-            }
-        }
-
-        author = infoRow("Yazar")
-        artist = infoRow("Sanatçı")
-        genre = select(".bento-hero-genres a").joinToString { it.text() }
-
+    private fun Document.mangaDetails(url: String): SManga {
         val statusText = infoRow("Durum")?.lowercase(Locale.ROOT)
-        status = when {
-            statusText == null -> SManga.UNKNOWN
-            statusText.contains("devam") -> SManga.ONGOING
-            statusText.contains("tamamlan") -> SManga.COMPLETED
-            statusText.contains("bırak") || statusText.contains("iptal") -> SManga.CANCELLED
-            statusText.contains("askı") -> SManga.ON_HIATUS
-            else -> SManga.UNKNOWN
-        }
+        val translationStatus = infoRow("Çeviri")
+        val genres = select(".bento-hero-genres a").map { it.text() }
+        val votes = selectFirst(".js-vote-count-text")?.text()?.parseCount()
+        return SManga(
+            url = url,
+            title = selectFirst("h1.bento-hero-title")!!.text(),
+            thumbnailUrl = selectFirst(".poster-card__image")?.absUrl("src"),
+            author = infoRow("Yazar"),
+            artist = infoRow("Sanatçı"),
+            genres = genres,
+            description = MarkdownDescription.Builder()
+                .description(selectFirst("#manga-desc-content"))
+                .build(),
+            altTitles = selectFirst("h1.bento-hero-title + div:not(.bento-hero-meta)")?.wholeText().orEmpty()
+                .split(ALT_TITLE_SEPARATOR),
+            rating = votes?.takeIf { it > 0 }?.let { SManga.Rating.of(ratingBox("Ortalama")?.substringBefore("/")?.trim()?.toDoubleOrNull(), 5, it) },
+            stats = SManga.Stats(
+                views = ratingBox("Görüntülenme")?.parseCount(),
+                followers = infoRow("Listesinde")?.parseCount(),
+            ),
+            extraInfo = listOf(
+                SManga.ExtraInfo("Tarih", infoRow("Tarih")),
+                SManga.ExtraInfo("Çeviri", translationStatus),
+            ),
+            originalLanguage = when {
+                "Manhwa" in genres -> "ko"
+                "Manhua" in genres -> "zh"
+                infoRow("Türü") == "Manga" -> "ja"
+                else -> null
+            },
+            status = when {
+                translationStatus?.contains("Bırakıldı") == true -> SManga.Status.DROPPED
+                statusText == null -> SManga.Status.UNKNOWN
+                statusText.contains("devam") -> SManga.Status.ONGOING
+                statusText.contains("tamamlan") -> SManga.Status.COMPLETED
+                statusText.contains("bırak") || statusText.contains("iptal") -> SManga.Status.CANCELLED
+                statusText.contains("askı") -> SManga.Status.ON_HIATUS
+                else -> SManga.Status.UNKNOWN
+            },
+        )
     }
 
     private fun Document.infoRow(label: String): String? = selectFirst(".bento-info-row:has(.bento-info-label:contains($label)) .bento-info-value")?.textOrNull()
 
-    // ============================= Chapters ==============================
+    private fun Document.ratingBox(label: String): String? = selectFirst(".rating-summary__box:contains($label) strong")?.textOrNull()
 
-    private suspend fun getChapterList(document: Document): List<SChapter> {
-        // The chapter list endpoint only accepts a signed key embedded in the series page
-        val key = CHAPTER_KEY_REGEX.find(document.html())?.groupValues?.get(1)
-            ?: throw Exception("Bölüm listesi anahtarı bulunamadı")
-
+    // The endpoint the series page itself fills and extends its chapter list with
+    private suspend fun getChapterList(url: HttpUrl): List<SChapter> {
+        val slug = url.pathSegments.last().removePrefix("manga-").removeSuffix(".html")
         val chapters = mutableListOf<SChapter>()
-        var offset: Int? = null
-
+        var offset = 0
         while (true) {
-            val form = FormBody.Builder()
-                .add("chapter_list_key", key)
-                .apply { offset?.let { add("offset", it.toString()) } }
+            val timestamp = Clock.System.now().epochSeconds
+            val body = FormBody.Builder()
+                .add("manga", slug)
+                .add("tur", "")
+                .add("offset", offset.toString())
+                .add("_t", timestamp.toString())
+                .add("_sig", "${slug}_${SIGNATURE_SEED}_$timestamp".sha256().toHexString())
                 .build()
-            val response = client.post("$baseUrl/cek/fetch_pages_manga.php", ajaxHeaders, Fetch.XHR, form)
-            // the chapter hrefs are relative, but this endpoint lives under /cek/
-            val elements = response.asJsoup()
-                .also { it.setBaseUri("$baseUrl/") }
-                .select("article.bento-ep-card")
-            if (elements.isEmpty()) break
+            val page = client.post("$baseUrl/cek/fetch_pages_manga.php", ajaxHeaders, Fetch.XHR.from(url), body)
+                .use { Jsoup.parse(it.body.byteStream(), null, "$baseUrl/") }
 
-            elements.mapTo(chapters, ::chapterFromElement)
-
-            // The site loads 20 entries initially, then 100 per "load more" request
-            offset = (offset ?: 0) + if (offset == null) 20 else 100
+            val cards = page.select("article.bento-ep-card")
+            if (offset == 0 && cards.isEmpty() && page.selectFirst(".empty-state:contains(Türkçe basım)") != null) {
+                throw Exception("Türkçe basımı olduğu için bu seri sitede yayımlanmıyor")
+            }
+            chapters += cards.flatMap(::chaptersFromCard)
+            val batch = if (offset == 0) FIRST_BATCH else BATCH
+            // Only the first and last responses carry the flag
+            val more = page.selectFirst("#has-more-chapters")?.attr("value")?.let { it == "1" } ?: (cards.size >= batch)
+            if (cards.isEmpty() || !more) break
+            offset += batch
         }
-
-        return chapters
+        return chapters.distinctBy { it.url }
     }
 
-    private fun chapterFromElement(element: Element): SChapter = SChapter.create().apply {
-        val link = element.selectFirst("a.bento-ep-title-link")!!
-        setUrlWithoutDomain(link.absUrl("href"))
-
+    // Stored urls keep the href's query (?fs_done=1), as earlier versions stored them
+    private fun chaptersFromCard(card: Element): List<SChapter> {
+        val link = card.selectFirst("a.bento-ep-title-link")!!
         val number = link.selectFirst(".bento-ep-chapter-num")?.text()?.removeSuffix(".")
-        val subtitle = element.selectFirst(".bento-ep-subtitle")?.textOrNull()
-        name = listOfNotNull("Bölüm $number", subtitle).joinToString(" - ")
-        chapter_number = number?.toFloatOrNull() ?: -1f
-        date_upload = parseRelativeDate(element.selectFirst(".bento-ep-meta-time")?.text())
+        // A chapter with several uploads has a row for each, the title links to the first
+        val uploads = card.select(".bento-ep-translation-row").ifEmpty { listOf(card) }
+        return uploads.mapIndexed { index, upload ->
+            val uploadLink = if (index == 0) link else upload.selectFirst("a.bento-ep-group-link")!!
+            val subtitle = upload.selectFirst(".bento-ep-subtitle, .bento-ep-row-name")?.textOrNull()?.removePrefix("└ ")
+            SChapter(
+                url = getUrlWithoutDomain(uploadLink.absUrl("href")),
+                name = listOfNotNull(number?.let { "Bölüm $it" }, subtitle).joinToString(" - ").ifEmpty { link.text() },
+                number = number?.toDoubleOrNull() ?: Double.NaN,
+                dateUpload = parseRelativeDate(upload.selectFirst(".bento-ep-meta-time")?.text()),
+                // Green dropdown entries are the translation groups, purple ones the uploading member
+                scanlators = upload.select(".chapter-dropdown-content .dropdown-item-yesil")
+                    .map { it.text() }
+                    .ifEmpty { listOfNotNull(upload.selectFirst(".chapter-dropdown-group-name")?.textOrNull()) }
+                    .distinct(),
+                stats = SChapter.Stats(views = upload.selectFirst(".bento-ep-meta-views")?.text()?.parseCount()),
+            )
+        }
     }
-
-    // =============================== Pages ===============================
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val response = client.get(baseUrl + chapter.url, Fetch.DOCUMENT)
-        val document = response.asJsoup()
+        val chapterUrl = getChapterUrl(chapter)
+        val document = client.get(chapterUrl, Fetch.DOCUMENT).asJsoup()
+        val ref = document.selectFirst("[data-ui-slot=frames]")?.attr("data-ui-ref")
+            ?: throw Exception(if (document.selectFirst("h2.mtr-auth-title, div#uyari") != null) LOGIN_REQUIRED else SITE_CHANGED)
+        // The site's reader asks for another script when an answer doesn't fit
+        return (0 until MAX_ATTEMPTS).firstNotNullOfOrNull { misses ->
+            val body = FramesRequestDto(ref, misses).toJsonRequestBody()
+            val frames = client.post("$baseUrl/app/manga/api/ui-sync.php?m=open", ajaxHeaders, Fetch.XHR.from(chapterUrl), body)
+                .parseAs<FramesDto>()
+            frames.pages(ref, measure(frames.script))
+        } ?: throw Exception(SITE_CHANGED)
+    }
 
-        if (document.selectFirst("div#uyari:contains(üye girişi)") != null) {
-            throw IOException("Bu bölümü okuyabilmek için WebView üzerinden üye girişi yapmanız gerekmektedir.")
-        }
+    // The site's reader loads its images with fetch()
+    override fun getImageRequest(page: Page): Request = super.getImageRequest(page).newBuilder()
+        .fetch(Fetch.XHR)
+        .build()
 
-        if (document.selectFirst("canvas#sliderCanvas, div.box h2:contains(Güvenlik Doğrulaması), div.cf-turnstile") != null) {
-            captchaUrl = response.request.url.toString()
-            throw IOException("Lütfen WebView'da Bot Korumasını geçin.")
-        }
-
-        val configScript = document.selectFirst("script[type=application/json][id^=rdm-]")
-            ?: throw Exception("Sayfa verisi bulunamadı")
-        val pageKey = configScript.attributes().firstNotNullOf { it.value.takeIf(HEX_KEY_REGEX::matches) }
-        val gatePath = GATE_PATH_REGEX.find(document.html())?.groupValues?.get(1)
-            ?: throw Exception("Sayfa verisi bulunamadı")
-
-        // The gate token is single-use and its response key unlocks the config for this page load only
-        val gateKey = client.post("$baseUrl/$gatePath", Fetch.XHR, "{}".toRequestBody(JSON_MEDIA_TYPE))
-            .parseAs<ReaderGateDto>().k
-        val config = configScript.data()
-            .decrypt("gate|$gateKey|reader")
-            .decrypt("boot|$pageKey|reader")
-            .parseAs<ReaderConfigDto>().data
-
-        return document.select("[${config.parts}]")
-            .sortedBy { it.attr(config.pageIndex).toInt() }
-            .mapIndexed { index, element ->
-                val imageUrl = element.attr(config.parts).decrypt("attr|$pageKey|reader").parseAs<List<String>>().first()
-                val order = element.attrOrNull(config.order)?.decrypt("order|$pageKey|reader")?.parseAs<List<Int>>()
-                val url = if (order.isNullOrEmpty()) {
-                    imageUrl
-                } else {
-                    imageUrl.toHttpUrl().newBuilder().fragment(order.joinToString(",")).toString()
-                }
-                Page(index, imageUrl = url)
+    /** Runs [script] as the site's reader does: on a hidden element's shadow root. It measures a layout. */
+    private suspend fun measure(script: String): String {
+        val bridge = "b" + UUID.randomUUID().toString().replace("-", "")
+        return runWebView {
+            userAgent = headers["User-Agent"]!!
+            webMessageBridge(bridge, setOf(baseUrl)) { resolve(it) }
+            onPageFinished {
+                evaluateJs(
+                    """
+                    (async () => {
+                        const host = document.createElement('div');
+                        host.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;overflow:hidden;visibility:hidden;pointer-events:none';
+                        document.documentElement.appendChild(host);
+                        return String(await new Function('h', ${script.toJsonString()})(host.attachShadow({ mode: 'closed' })));
+                    })().catch(() => '').then(answer => $bridge.postMessage(answer));
+                    """.trimIndent(),
+                )
             }
-    }
-
-    private fun String.decrypt(key: String): String {
-        val bytes = Base64.decode(replace('-', '+').replace('_', '/'), Base64.DEFAULT)
-        for (i in bytes.indices) {
-            bytes[i] = (bytes[i].toInt() xor key[i % key.length].code).toByte()
+            loadData(baseUrl, "<!DOCTYPE html>")
         }
-        return String(bytes, Charsets.UTF_8)
-    }
-
-    // ============================= Utilities =============================
-
-    /**
-     * Images are served as N horizontal strips in shuffled order. Each entry of the fragment is
-     * `flip * 100 + destination` for the source strip at that index, where flip bit 1 mirrors
-     * horizontally and bit 2 mirrors vertically.
-     */
-    private fun scrambledImageInterceptor(chain: Interceptor.Chain): Response {
-        val request = chain.request()
-        val response = chain.proceed(request)
-        val order = request.url.fragment
-            ?.takeIf { it.isNotEmpty() && it.all { c -> c.isDigit() || c == ',' } }
-            ?.split(',')
-            ?.map(String::toInt)
-            ?: return response
-
-        val source = response.use {
-            BitmapFactory.decodeStream(it.body.byteStream())
-        } ?: throw IOException("Resim çözülemedi")
-
-        val stripHeight = source.height / order.size
-        val output = Bitmap.createBitmap(source.width, stripHeight * order.size, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(output)
-
-        order.forEachIndexed { sourceIndex, code ->
-            val flip = code / 100
-            val destination = code % 100
-            val src = Rect(0, sourceIndex * stripHeight, source.width, (sourceIndex + 1) * stripHeight)
-            val top = destination * stripHeight
-            val dst = Rect(0, top, source.width, top + stripHeight)
-
-            canvas.save()
-            canvas.scale(
-                if (flip and 1 != 0) -1f else 1f,
-                if (flip and 2 != 0) -1f else 1f,
-                source.width / 2f,
-                top + stripHeight / 2f,
-            )
-            canvas.drawBitmap(source, src, dst, null)
-            canvas.restore()
-        }
-        source.recycle()
-
-        val buffer = Buffer().apply {
-            output.compress(Bitmap.CompressFormat.JPEG, 95, outputStream())
-        }
-        output.recycle()
-
-        return response.newBuilder()
-            .body(buffer.asResponseBody("image/jpeg".toMediaType()))
-            .build()
     }
 
     private fun verifyChallengeInterceptor(chain: Interceptor.Chain): Response {
@@ -363,19 +309,17 @@ abstract class MangaTR : KeiSource() {
             if (bodyString.contains("/cek/verify.php")) {
                 val challenge = CHALLENGE_REGEX.find(bodyString)?.groupValues?.get(1)
                 if (challenge != null) {
+                    response.close()
                     val verifyUrl = request.url.newBuilder().encodedPath("/cek/verify.php").build()
                     val verifyRequest = request.newBuilder()
                         .url(verifyUrl)
                         .post(ChallengeRequestDto(challenge).toJsonRequestBody())
                         .header("Accept", "application/json")
-                        .header("Referer", request.url.toString())
                         .header("X-Requested-With", "XMLHttpRequest")
-                        .fetch(Fetch.XHR)
+                        .fetch(Fetch.XHR.from(request.url))
                         .build()
 
                     network.client.newCall(verifyRequest).execute().close()
-
-                    response.close()
                     return chain.proceed(request)
                 }
             }
@@ -383,28 +327,40 @@ abstract class MangaTR : KeiSource() {
         return response
     }
 
+    // Ages are shown compactly ("6y", "3a", "2h"); older markup spelled them out ("3 gün önce")
     private fun parseRelativeDate(dateString: String?): Long {
-        if (dateString == null) return 0L
-        val text = dateString.lowercase(Locale.ROOT)
-        val number = NUMBER_REGEX.find(text)?.value?.toLongOrNull() ?: return 0L
+        val match = dateString?.lowercase(TURKISH)?.let(RELATIVE_DATE_REGEX::find) ?: return 0L
+        val number = match.groupValues[1].toLong()
+        val unitText = match.groupValues[2]
         val unit = when {
-            text.contains("saniye") -> ChronoUnit.SECONDS
-            text.contains("dakika") || text.contains("dk") -> ChronoUnit.MINUTES
-            text.contains("saat") -> ChronoUnit.HOURS
-            text.contains("gün") -> ChronoUnit.DAYS
-            text.contains("hafta") -> ChronoUnit.WEEKS
-            text.contains("ay") -> ChronoUnit.MONTHS
-            text.contains("yıl") -> ChronoUnit.YEARS
+            unitText.startsWith("sn") || unitText.startsWith("san") -> ChronoUnit.SECONDS
+            unitText == "d" || unitText.startsWith("dk") || unitText.startsWith("dak") -> ChronoUnit.MINUTES
+            unitText == "s" || unitText.startsWith("sa") -> ChronoUnit.HOURS
+            unitText.startsWith("g") -> ChronoUnit.DAYS
+            unitText.startsWith("h") -> ChronoUnit.WEEKS
+            unitText.startsWith("a") -> ChronoUnit.MONTHS
+            unitText.startsWith("y") -> ChronoUnit.YEARS
             else -> return 0L
         }
         return ZonedDateTime.now().minus(number, unit).toInstant().toEpochMilli()
     }
 
     companion object {
-        private val NUMBER_REGEX = Regex("""\d+""")
+        private val TURKISH = Locale.forLanguageTag("tr")
+
+        // Some series have only runs of spaces between their names
+        private val ALT_TITLE_SEPARATOR = Regex("""[,;]|\s{2,}""")
+        private val RELATIVE_DATE_REGEX = Regex("""(\d+)\s*([a-zçğıöşü]+)""")
         private val CHALLENGE_REGEX = Regex("""challenge:\s*"([^"]+)"""")
-        private val CHAPTER_KEY_REGEX = Regex("""listKey:\s*'([^']+)'""")
-        private val GATE_PATH_REGEX = Regex("""_fpx\s*=\s*"([^"]+)"""")
-        private val HEX_KEY_REGEX = Regex("""[0-9a-f]{32}""")
+        private val CHAPTER_URL_REGEX = Regex("""id-\d+-read-(.+)-chapter-[^/]+\.html""")
+        private const val LOGIN_REQUIRED = "Bu bölümü okuyabilmek için WebView üzerinden üye girişi yapmanız gerekmektedir."
+        private const val SITE_CHANGED = "Site yapısı değişmiş; eklentinin güncellenmesi gerekiyor."
+        private const val IMAGE_HOST = "image.mngtr.site"
+
+        // Sum of --mdx-white and --mdx-black in the site's stylesheet, which its script signs with
+        private const val SIGNATURE_SEED = 111111
+        private const val FIRST_BATCH = 20
+        private const val BATCH = 100
+        private const val MAX_ATTEMPTS = 3
     }
 }

@@ -2,24 +2,22 @@ package eu.kanade.tachiyomi.extension.vi.minotruyen
 
 import android.util.Base64
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.cryptoJsDecrypt
 import keiyoushi.utils.extractNextJs
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonElement
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -45,7 +43,7 @@ abstract class MinoTruyen : KeiSource() {
 
     // ============================== Popular ==============================
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
         val url = "${getApiUrl()}/books".toHttpUrl().newBuilder()
             .addQueryParameter("take", "24")
             .addQueryParameter("page", page.toString())
@@ -59,7 +57,7 @@ abstract class MinoTruyen : KeiSource() {
 
     override val supportsLatest = false
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = getPopularManga(page)
+    override suspend fun getLatestMangaList(page: Int): MangasPage = getPopularMangaList(page)
 
     // ============================== Search ===============================
 
@@ -96,40 +94,38 @@ abstract class MinoTruyen : KeiSource() {
 
         val bookId = url.pathSegments.getOrNull(categoryIndex + 2)?.toIntOrNull() ?: return null
         val manga = SManga.create().apply { setUrlWithoutDomain("/books/$bookId") }
-        return fetchMangaUpdate(manga, emptyList(), true, false).manga
+        return getMangaUpdate(manga, emptyList(), true, false).manga()
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
+    ): SMangaUpdate {
         val bookId = manga.url.substringAfterLast("/")
         val apiUrl = getApiUrl()
-        val mangaDeferred = if (fetchDetails) {
-            async {
-                client.get("$apiUrl/books/$bookId", Fetch.XHR)
-                    .parseAs<BookDetailResponse>()
-                    .toSManga(baseUrl)
-            }
-        } else {
-            null
-        }
-        val chaptersDeferred = if (fetchChapters) {
-            async {
-                val url = "$apiUrl/books/$bookId/chapters".toHttpUrl().newBuilder()
-                    .addQueryParameter("order", "desc")
-                    .build()
-                client.get(url, Fetch.XHR).parseAs<ChaptersResponse>().toSChapterList(bookId)
-            }
-        } else {
-            null
-        }
 
-        SMangaUpdate(
-            manga = mangaDeferred?.await() ?: manga,
-            chapters = chaptersDeferred?.await() ?: chapters,
+        return SMangaUpdate(
+            manga = {
+                if (fetchDetails) {
+                    client.get("$apiUrl/books/$bookId", Fetch.XHR)
+                        .parseAs<BookDetailResponse>()
+                        .toSManga(baseUrl)
+                } else {
+                    manga
+                }
+            },
+            chapters = {
+                if (fetchChapters) {
+                    val url = "$apiUrl/books/$bookId/chapters".toHttpUrl().newBuilder()
+                        .addQueryParameter("order", "desc")
+                        .build()
+                    client.get(url, Fetch.XHR).parseAs<ChaptersResponse>().toSChapterList(bookId)
+                } else {
+                    chapters
+                }
+            },
         )
     }
 

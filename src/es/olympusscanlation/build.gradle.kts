@@ -6,9 +6,8 @@ plugins {
 
 keiyoushi {
     name = "Olympus Scanlation"
-    versionCode = 4
+    versionCode = 6
     contentWarning = ContentWarning.SAFE
-    libVersion = "1.6"
 
     source {
         lang = "es"

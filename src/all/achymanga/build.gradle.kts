@@ -1,0 +1,27 @@
+import io.github.keiyoushi.gradle.api.ContentWarning
+
+plugins {
+    alias(kei.plugins.extension)
+}
+
+keiyoushi {
+    name = "AchyManga"
+    versionCode = 1
+    contentWarning = ContentWarning.MIXED
+
+    source {
+        lang = "es"
+        baseUrl = "https://achymanga.online"
+    }
+
+    source {
+        lang = "en"
+        baseUrl = "https://achymanga.online"
+    }
+
+    deeplink {
+        host("achymanga.online")
+        host("www.achymanga.online")
+        path("/manga/..*")
+    }
+}

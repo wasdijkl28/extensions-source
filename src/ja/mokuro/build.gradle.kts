@@ -6,9 +6,8 @@ plugins {
 
 keiyoushi {
     name = "Mokuro"
-    versionCode = 7
+    versionCode = 9
     contentWarning = ContentWarning.MIXED
-    libVersion = "1.6"
 
     deeplink {
         host("mokuro.moe")

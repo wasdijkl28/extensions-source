@@ -1,16 +1,16 @@
 package eu.kanade.tachiyomi.extension.en.manhuatop
 
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.string
@@ -28,11 +28,11 @@ import org.jsoup.nodes.Document
 @Source
 abstract class ManhuaTop : KeiSource() {
 
-    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = rateLimit(2) { it.encodedPath.startsWith("/api/") }
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = rateLimit(4) { it.encodedPath.startsWith("/api/") }
 
-    override suspend fun getPopularManga(page: Int): MangasPage = getSearchMangaList(page, "", FilterList(SortFilter("trending-week")))
+    override suspend fun getPopularMangaList(page: Int): MangasPage = getSearchMangaList(page, "", FilterList(SortFilter("trending-week")))
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = getSearchMangaList(page, "", FilterList(SortFilter("latest_update")))
+    override suspend fun getLatestMangaList(page: Int): MangasPage = getSearchMangaList(page, "", FilterList(SortFilter("latest_update")))
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val keyword = query.trim()
@@ -64,7 +64,7 @@ abstract class ManhuaTop : KeiSource() {
             chapters = emptyList(),
             fetchDetails = true,
             fetchChapters = false,
-        ).manga
+        ).manga()
     }
 
     // Entries saved by the Madara version can store the WordPress post id, with the path in memo
@@ -72,31 +72,29 @@ abstract class ManhuaTop : KeiSource() {
 
     override fun getMangaUrl(manga: SManga): String = baseUrl + mangaPath(manga)
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
-        val details = async { if (fetchDetails) parseDetails(manga, client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()) else manga }
-        val chapterList = async { if (fetchChapters) fetchChapters(mangaPath(manga)) else chapters }
-
-        SMangaUpdate(details.await(), chapterList.await())
-    }
+    ): SMangaUpdate = SMangaUpdate(
+        manga = { if (fetchDetails) parseDetails(manga, client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()) else manga },
+        chapters = { if (fetchChapters) fetchChapters(mangaPath(manga)) else chapters },
+    )
 
     private fun parseDetails(manga: SManga, document: Document): SManga = manga.apply {
         title = document.selectFirst("h1#manga-title")!!.text()
-        thumbnail_url = document.selectFirst(".detail-cover img")?.absUrl("src")
+        thumbnailUrl = document.selectFirst(".detail-cover img")?.absUrl("src")
         author = document.metadata("Author").joinToString().ifEmpty { null }
         artist = document.metadata("Artist").joinToString().ifEmpty { null }
-        genre = (document.metadata("Type") + document.select(".genre-chips a, .tags-chips a").eachText())
-            .distinctBy(String::lowercase).joinToString().ifEmpty { null }
+        genres = (document.metadata("Type") + document.select(".genre-chips a, .tags-chips a").eachText())
+            .distinctBy(String::lowercase)
         status = when (document.selectFirst(".detail-stats .status-badge")?.text()?.lowercase()) {
-            "ongoing" -> SManga.ONGOING
-            "completed" -> SManga.COMPLETED
-            "on hold" -> SManga.ON_HIATUS
-            "canceled" -> SManga.CANCELLED
-            else -> SManga.UNKNOWN
+            "ongoing" -> SManga.Status.ONGOING
+            "completed" -> SManga.Status.COMPLETED
+            "on hold" -> SManga.Status.ON_HIATUS
+            "canceled" -> SManga.Status.CANCELLED
+            else -> SManga.Status.UNKNOWN
         }
         val info = listOfNotNull(
             document.selectFirst(".detail-stats .card-rating")?.textOrNull()?.let { "★ $it" },
@@ -141,29 +139,24 @@ abstract class ManhuaTop : KeiSource() {
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val chapterUrl = getChapterUrl(chapter).toHttpUrl()
-        val images = buildList {
-            var page = 1
-            do {
-                val content = chapterUrl.newBuilder().apply { if (page > 1) addQueryParameter("content_page", page.toString()) }.build()
-                val response = client.get(apiUrl("reader", content, "content"), Fetch.XHR).parseAs<ContentDto>()
-                addAll(response.images)
-                page++
-            } while (response.hasMore)
-        }
+        val response = client.get(
+            apiUrl("reader", chapterUrl, "content"),
+            Fetch.XHR,
+        ).parseAs<ContentDto>()
 
-        return images.mapIndexed { index, image -> Page(index, imageUrl = image.url) }
+        return response.images.mapIndexed { index, image -> Page(index, imageUrl = image.url) }
     }
 
     override val supportsRelatedMangas = true
 
-    override suspend fun fetchRelatedMangaList(manga: SManga): List<SManga> = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
+    override suspend fun getRelatedMangaList(manga: SManga): List<SManga> = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
         .select(".detail-recommendations li.manga-card, .related-manga li.manga-card")
         .map { card ->
             SManga.create().apply {
                 val link = card.selectFirst("h3 a")!!
                 url = link.absUrl("href").toHttpUrl().encodedPath
                 title = link.text()
-                thumbnail_url = card.selectFirst(".cover-link img")?.absUrl("src")
+                thumbnailUrl = card.selectFirst(".cover-link img")?.absUrl("src")
             }
         }
         .distinctBy { it.url }

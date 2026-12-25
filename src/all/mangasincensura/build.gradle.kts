@@ -1,0 +1,27 @@
+import io.github.keiyoushi.gradle.api.ContentWarning
+
+plugins {
+    alias(kei.plugins.extension)
+}
+
+keiyoushi {
+    name = "Mangas Sin Censura"
+    versionCode = 3
+    contentWarning = ContentWarning.NSFW
+
+    source {
+        lang = "es"
+        baseUrl = "https://mangasincensura.com"
+    }
+
+    source {
+        name = "Uncensored Manga"
+        lang = "en"
+        baseUrl = "https://uncensoredmanga.com"
+    }
+
+    deeplink {
+        path("/manhwa_index")
+        path("/chapter")
+    }
+}

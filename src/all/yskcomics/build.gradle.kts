@@ -6,9 +6,8 @@ plugins {
 
 keiyoushi {
     name = "YSK Comics"
-    versionCode = 2
+    versionCode = 3
     contentWarning = ContentWarning.SAFE
-    libVersion = "1.6"
 
     listOf("ar", "en").forEach {
         source {

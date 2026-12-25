@@ -1,18 +1,16 @@
 package eu.kanade.tachiyomi.extension.fr.manganova
 
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.parseAs
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -33,10 +31,10 @@ abstract class MangaNova : KeiSource() {
     }
 
     // Popular
-    override suspend fun getPopularManga(page: Int) = parseSearch(client.get("$apiUrl/catalogue/", Fetch.XHR))
+    override suspend fun getPopularMangaList(page: Int) = parseSearch(client.get("$apiUrl/catalogue/", Fetch.XHR))
 
     // Latest
-    override suspend fun getLatestUpdates(page: Int) = client.get(
+    override suspend fun getLatestMangaList(page: Int) = client.get(
         "$apiUrl/catalogue/",
         Fetch.XHR,
     ).parseAs<Catalogue>().newSeries.map {
@@ -88,20 +86,15 @@ abstract class MangaNova : KeiSource() {
     }
 
     // MangaUpdate
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
-        val details = async {
-            if (fetchDetails) getMangaDetails(manga) else manga
-        }
-        val chapterList = async {
-            if (fetchChapters) getChapterList(manga) else chapters
-        }
-        SMangaUpdate(details.await(), chapterList.await())
-    }
+    ): SMangaUpdate = SMangaUpdate(
+        manga = { if (fetchDetails) getMangaDetails(manga) else manga },
+        chapters = { if (fetchChapters) getChapterList(manga) else chapters },
+    )
 
     // Details
     private suspend fun getMangaDetails(manga: SManga): SManga {
@@ -133,14 +126,14 @@ abstract class MangaNova : KeiSource() {
                 val chapter = SChapter.create().apply {
                     name = category.title + " - " + chapter.title + " - " + chapter.subTitle
                     setUrlWithoutDomain("$baseUrl/lecture-en-ligne/${serie.slug}/chapitre/${chapter.number}")
-                    chapter_number = chapter.number
-                    date_upload = currentEpoch + (chapter.availableTime * 1000L)
+                    chapterNumber = chapter.number
+                    dateUpload = currentEpoch + (chapter.availableTime * 1000L)
                 }
                 chapterList.add(chapter)
             }
         }
 
-        return chapterList.sortedByDescending { it.chapter_number }
+        return chapterList.sortedByDescending { it.chapterNumber }
     }
 
     // Pages

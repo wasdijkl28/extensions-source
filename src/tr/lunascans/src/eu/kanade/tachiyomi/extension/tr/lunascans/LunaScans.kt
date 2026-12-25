@@ -1,12 +1,12 @@
 package eu.kanade.tachiyomi.extension.tr.lunascans
 
 import eu.kanade.tachiyomi.multisrc.madara.MadaraNoAjax
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
 import keiyoushi.utils.asJsoup
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -20,8 +20,8 @@ import java.util.Locale
 abstract class LunaScans : MadaraNoAjax() {
     override val chapterDateFormat = DateTimeFormatter.ofPattern("dd.MM.yyyy", Locale.ROOT)
 
-    override suspend fun getPopularManga(page: Int) = parseArchivePage(page, "views")
-    override suspend fun getLatestUpdates(page: Int) = parseArchivePage(page, "latest")
+    override suspend fun getPopularMangaList(page: Int) = parseArchivePage(page, "views")
+    override suspend fun getLatestMangaList(page: Int) = parseArchivePage(page, "latest")
 
     private suspend fun parseArchivePage(page: Int, order: String): MangasPage {
         val url = baseUrl.toHttpUrl().resolve("/$mangaSubString/")!!.newBuilder().apply {
@@ -44,15 +44,15 @@ abstract class LunaScans : MadaraNoAjax() {
         if (element.tagName() == "a") {
             val url = element.attr("abs:href").takeIf(String::isNotBlank) ?: return null
             val slug = url.toHttpUrl().encodedPath.trimEnd('/').substringAfterLast('/').takeIf(String::isNotEmpty) ?: return null
-            val name = element.selectFirst(".tuhaf-ch-name")?.text()?.trim()
-                ?: element.ownText().trim().ifBlank { element.text().trim() }
+            val name = element.selectFirst(".tuhaf-ch-name")?.text()
+                ?: element.ownText().ifBlank { element.text() }
             val date = element.selectFirst(".tuhaf-ch-date")?.text()
                 ?: element.selectFirst(chapterDateSelector)?.text()
 
             return SChapter.create().apply {
                 this.url = slug
                 this.name = name
-                date_upload = parseChapterDate(date)
+                dateUpload = parseChapterDate(date)
                 memo = buildJsonObject { put("mangaPath", mangaPath) }
             }
         }
@@ -60,14 +60,9 @@ abstract class LunaScans : MadaraNoAjax() {
     }
 
     override fun parsePages(document: Document): List<Page> {
-        val pageList = super.parsePages(document)
-
-        if (
-            pageList.isEmpty() &&
-            document.select(".content-blocked, .login-required").isNotEmpty()
-        ) {
-            throw Exception("Okumak için WebView üzerinden giriş yapın")
+        if (document.selectFirst(".tuhaf-lock") != null) {
+            throw Exception("Log in via WebView to read this chapter")
         }
-        return pageList
+        return super.parsePages(document)
     }
 }

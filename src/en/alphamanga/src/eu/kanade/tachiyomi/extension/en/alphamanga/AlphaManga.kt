@@ -1,31 +1,37 @@
 package eu.kanade.tachiyomi.extension.en.alphamanga
 
 import android.util.Base64
+import android.webkit.CookieManager
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
+import keiyoushi.network.setDesktopUserAgent
+import keiyoushi.network.setMobileUserAgent
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.utils.WebViewTimeoutException
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.readUShortLittleEndian
+import keiyoushi.utils.runWebViewBlocking
 import keiyoushi.utils.string
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import okhttp3.Response
+import java.io.IOException
 
 @Source
 abstract class AlphaManga :
@@ -34,9 +40,44 @@ abstract class AlphaManga :
     override val supportsLatest = false
     private val preferences by getPreferencesLazy()
 
-    override fun OkHttpClient.Builder.configureClient() = addInterceptor(ImageInterceptor())
+    override fun OkHttpClient.Builder.configureClient() = addInterceptor(::wafInterceptor)
+        .addInterceptor(ImageInterceptor())
 
-    override suspend fun getPopularManga(page: Int): MangasPage = getSearchMangaList(page, "", FilterList())
+    // CloudFront answers every request with an AWS WAF JavaScript challenge until an aws-waf-token
+    // cookie is set, which only the challenge script can mint, so let a WebView run it and retry.
+    private fun wafInterceptor(chain: Interceptor.Chain): Response {
+        val request = chain.request()
+        val sentToken = wafToken()
+        val response = chain.proceed(request)
+        if (!response.isWafChallenge()) return response
+        response.close()
+
+        synchronized(this) {
+            if (wafToken() == sentToken) {
+                try {
+                    runWebViewBlocking<Unit>(chain.call()) {
+                        userAgent = request.header("User-Agent")!!
+                        blockImages = true
+                        poll { if (wafToken().let { it != null && it != sentToken }) resolve(Unit) }
+                        loadUrl(baseUrl)
+                    }
+                } catch (e: WebViewTimeoutException) {
+                    throw IOException("The site's security check did not pass, open it in WebView and try again", e)
+                }
+            }
+        }
+
+        return chain.proceed(request)
+    }
+
+    private fun Response.isWafChallenge() = code == 202 && header("x-amzn-waf-action") == "challenge"
+
+    // The challenge script sets the token from JavaScript, which only CookieManager sees while the WebView runs
+    private fun wafToken(): String? = CookieManager.getInstance().getCookie(baseUrl)
+        ?.split("; ")
+        ?.firstOrNull { it.startsWith("aws-waf-token=") }
+
+    override suspend fun getPopularMangaList(page: Int): MangasPage = getSearchMangaList(page, "", FilterList())
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val genre = filters.firstInstanceOrNull<GenreFilter>()?.value
@@ -52,57 +93,53 @@ abstract class AlphaManga :
         return MangasPage(mangas, result.hasMore)
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
+    ): SMangaUpdate {
         val hideLocked = preferences.getBoolean(HIDE_LOCKED_PREF_KEY, false)
-        val mangas = async {
-            if (!fetchDetails) return@async manga
-            val document = client.get(getMangaUrl(manga), desktopHeaders, Fetch.DOCUMENT).asJsoup()
-            SManga.create().apply {
-                title = document.selectFirst("h1.c-h1")!!.text()
-                author = document.select("h3.p-manga-detail__about-label")
-                    .filter { it.text().contains("Author") }
-                    .joinToString { it.text().substringBeforeLast("/").trim() }
-                artist = document.select("h3.p-manga-detail__about-label")
-                    .filter { it.text().contains("Illustrator") }
-                    .joinToString { it.text().substringBeforeLast("/").trim() }
-                description = document.selectFirst("p.p-manga-detail__about-overview-text")?.text()
-                genre = document.select(".p-manga-detail__tags .c-tag").joinToString { it.text() }
-                status = when (document.selectFirst(".p-manga-detail__status p")?.text()) {
-                    "Ongoing" -> SManga.ONGOING
-                    "Completed" -> SManga.COMPLETED
-                    "Suspended" -> SManga.ON_HIATUS
-                    else -> SManga.UNKNOWN
+        return SMangaUpdate(
+            manga = details@{
+                if (!fetchDetails) return@details manga
+                val document = client.get(getMangaUrl(manga), desktopHeaders, Fetch.DOCUMENT).asJsoup()
+                SManga.create().apply {
+                    title = document.selectFirst("h1.c-h1")!!.text()
+                    author = document.select("h3.p-manga-detail__about-label")
+                        .filter { it.text().contains("Author") }
+                        .joinToString { it.text().substringBeforeLast("/").trim() }
+                    artist = document.select("h3.p-manga-detail__about-label")
+                        .filter { it.text().contains("Illustrator") }
+                        .joinToString { it.text().substringBeforeLast("/").trim() }
+                    description = document.selectFirst("p.p-manga-detail__about-overview-text")?.text()
+                    genres = document.select(".p-manga-detail__tags .c-tag").map { it.text() }
+                    status = when (document.selectFirst(".p-manga-detail__status p")?.text()) {
+                        "Ongoing" -> SManga.Status.ONGOING
+                        "Completed" -> SManga.Status.COMPLETED
+                        "Suspended" -> SManga.Status.ON_HIATUS
+                        else -> SManga.Status.UNKNOWN
+                    }
+                    thumbnailUrl = document.selectFirst("img.p-manga-detail__banner-image")?.absUrl("src")
                 }
-                thumbnail_url = document.selectFirst("img.p-manga-detail__banner-image")?.absUrl("src")
-            }
-        }
-
-        val chapterList = async {
-            if (!fetchChapters) return@async chapters
-            client.get("$baseUrl/manga/${manga.url}/episodes.json", Fetch.XHR).parseAs<ChapterResponse>().episodes
-                .filter { !hideLocked || !it.isLocked }
-                .map { it.toSChapter(manga.url) }
-        }
-
-        SMangaUpdate(
-            mangas.await(),
-            chapterList.await(),
+            },
+            chapters = episodes@{
+                if (!fetchChapters) return@episodes chapters
+                client.get("$baseUrl/manga/${manga.url}/episodes.json", Fetch.XHR).parseAs<ChapterResponse>().episodes
+                    .filter { !hideLocked || !it.isLocked }
+                    .map { it.toSChapter(manga.url) }
+            },
         )
     }
 
     // load desktop selectors
     private val desktopHeaders get() = headersBuilder()
-        .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36")
+        .setDesktopUserAgent()
         .build()
 
     // force mobile ua for high resolution images
     private val mobileHeaders get() = headersBuilder()
-        .set("User-Agent", "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Mobile Safari/537.36")
+        .setMobileUserAgent()
         .build()
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
@@ -112,7 +149,8 @@ abstract class AlphaManga :
         val pages = viewer.attr("v-bind:pages").parseAs<List<String>>()
         val keys = viewer.attr("placeholder").extractKeys()
 
-        return pages.filterNot { it == "first" || it == "last" }.mapIndexed { index, url ->
+        // "first", "last" and "" stand for the viewer's own pages, which have no key
+        return pages.filter { it.startsWith("http") }.mapIndexed { index, url ->
             val keyEncoded = Base64.encodeToString(keys[index], Base64.NO_WRAP)
             Page(index, imageUrl = "$url#key=$keyEncoded")
         }
@@ -153,7 +191,7 @@ abstract class AlphaManga :
         }.also(screen::addPreference)
     }
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = throw UnsupportedOperationException()
+    override suspend fun getLatestMangaList(page: Int): MangasPage = throw UnsupportedOperationException()
 
     companion object {
         private const val HIDE_LOCKED_PREF_KEY = "hide_locked"

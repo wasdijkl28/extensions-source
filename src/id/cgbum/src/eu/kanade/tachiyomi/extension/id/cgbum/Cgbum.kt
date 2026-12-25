@@ -1,72 +1,110 @@
 package eu.kanade.tachiyomi.extension.id.cgbum
 
+import android.util.Base64
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
+import keiyoushi.network.post
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.source.model.getUrlWithoutDomain
+import keiyoushi.utils.MarkdownDescription
+import keiyoushi.utils.array
 import keiyoushi.utils.asJsoup
+import keiyoushi.utils.decodeHex
+import keiyoushi.utils.firstInstance
+import keiyoushi.utils.int
 import keiyoushi.utils.parseAs
-import keiyoushi.utils.textOrNull
+import keiyoushi.utils.sha256
+import keiyoushi.utils.string
 import keiyoushi.utils.toJsonElement
+import keiyoushi.utils.toJsonRequestBody
+import keiyoushi.utils.xorInPlace
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
+import java.security.SecureRandom
 
 @Source
 abstract class Cgbum : KeiSource() {
 
-    override suspend fun getPopularManga(page: Int): MangasPage = getMangaList(listUrl(page).addQueryParameter("sort", "views").build())
+    private val sid = ByteArray(24).also(SecureRandom()::nextBytes).toHexString()
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = getMangaList(listUrl(page).addQueryParameter("sort", "latest").build())
+    @Volatile
+    private var grant = ""
+
+    @Volatile
+    private var nextPage: NextPage? = null
+
+    private val readerAccessHeaders
+        get() = headers.newBuilder()
+            .set("X-Reader-Access", "1")
+            .build()
+
+    override suspend fun getPopularMangaList(page: Int): MangasPage = getMangaList("$baseUrl/populer".toHttpUrl(), page)
+
+    override suspend fun getLatestMangaList(page: Int): MangasPage = getMangaList(listUrl().addQueryParameter("sort", "latest").build(), page)
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         if (query.isNotBlank()) {
             val url = "$baseUrl/cari".toHttpUrl().newBuilder()
                 .addQueryParameter("q", query)
+                .addQueryParameter("sort", filters.firstInstance<SearchSortFilter>().value)
                 .build()
-            return getMangaList(url)
+            return getMangaList(url, page)
         }
 
-        val url = listUrl(page).apply {
+        val url = listUrl().apply {
             filters.filterIsInstance<UrlFilter>().forEach { it.addToUrl(this) }
         }.build()
-        return getMangaList(url)
+        return getMangaList(url, page)
     }
 
-    private fun listUrl(page: Int): HttpUrl.Builder = "$baseUrl/daftar-komik".toHttpUrl().newBuilder()
-        .addQueryParameter("page", page.toString())
+    private fun listUrl(): HttpUrl.Builder = "$baseUrl/daftar-komik".toHttpUrl().newBuilder()
 
-    private suspend fun getMangaList(url: HttpUrl): MangasPage {
+    private suspend fun getMangaList(listing: HttpUrl, page: Int): MangasPage {
+        val url = nextPage?.takeIf { it.listing == listing && it.page == page }?.url
+            ?: listing.newBuilder().setQueryParameter("page", page.toString()).build()
         val document = client.get(url, Fetch.DOCUMENT).asJsoup()
-        val mangas = document.select("article.comic-card").map { element ->
-            SManga.create().apply {
-                val link = element.selectFirst("h3.comic-card-title a")!!
-                title = link.text()
-                setUrlWithoutDomain(link.absUrl("href"))
-                thumbnail_url = element.selectFirst("img")?.absUrl("src")
-            }
-        }
-        return MangasPage(mangas, document.selectFirst("a[rel=next]") != null)
+        val mangas = document.select("article.comic-card").map(::mangaFromCard)
+        val next = document.selectFirst("a[rel=next]")?.absUrl("href")?.toHttpUrl()
+        nextPage = next?.let { NextPage(listing, page + 1, it) }
+        return MangasPage(mangas, next != null)
+    }
+
+    private class NextPage(val listing: HttpUrl, val page: Int, val url: HttpUrl)
+
+    private fun mangaFromCard(element: Element): SManga {
+        val link = element.selectFirst("h3.comic-card-title a")!!
+        return SManga(
+            title = link.text(),
+            url = getUrlWithoutDomain(link.absUrl("href")),
+            thumbnailUrl = element.selectFirst("img")?.absUrl("src"),
+            status = parseStatus(element.selectFirst(".badge-status")?.text()),
+        )
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
         if (url.host != baseUrl.toHttpUrl().host) return null
         val segments = url.pathSegments
         if (segments.size < 2 || segments[0] !in MANGA_PATHS) return null
-
-        val manga = SManga.create().apply { this.url = "/komik/${segments[1]}" }
-        return fetchMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga
+        return getMangaUpdate(
+            SManga("/komik/${segments[1]}", ""),
+            emptyList(),
+            true,
+            false,
+        ).manga()
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
@@ -74,48 +112,98 @@ abstract class Cgbum : KeiSource() {
     ): SMangaUpdate {
         val document = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
         return SMangaUpdate(
-            manga = parseDetails(document).apply { url = manga.url },
+            manga = parseDetails(document),
             chapters = parseChapters(document),
         )
     }
 
-    private fun parseDetails(document: Document): SManga = SManga.create().apply {
-        title = document.selectFirst("button[data-title]")!!.attr("data-title")
-        thumbnail_url = document.selectFirst(".comic-cover img")?.absUrl("src")
+    private fun parseDetails(document: Document) = SManga(
+        url = getUrlWithoutDomain(document.location()),
+        title = document.selectFirst("button[data-title]")!!.attr("data-title"),
+        thumbnailUrl = document.selectFirst(".comic-cover img")?.absUrl("src"),
         author = document.selectFirst(".meta-row:has(.meta-label:containsOwn(Author)) .meta-value")
             ?.text()
-            ?.takeIf { it != "-" }
-        genre = buildList {
-            document.select(".comic-genres a.genre-pill").mapTo(this) { it.text() }
+            ?.takeIf { it != "-" },
+        genres = buildList {
             document.selectFirst(".meta-row:has(.meta-label:containsOwn(Tipe)) .meta-value")?.text()?.let(::add)
-        }.joinToString()
-        status = when (document.selectFirst(".comic-cover .badge-status")?.text()?.lowercase()) {
-            "ongoing" -> SManga.ONGOING
-            "tamat" -> SManga.COMPLETED
-            else -> SManga.UNKNOWN
-        }
-        description = buildString {
-            document.selectFirst(".synopsis-content")?.textOrNull()?.let(::append)
-            document.selectFirst("p.comic-alt-title")?.textOrNull()?.let {
-                if (isNotEmpty()) append("\n\n")
-                append("Judul alternatif: ", it)
-            }
-        }
-    }
+            document.select(".comic-genres a.genre-pill").mapTo(this) { it.text() }
+        },
+        status = parseStatus(document.selectFirst(".comic-cover .badge-status")?.text()),
+        description = MarkdownDescription.Builder()
+            .description(document.selectFirst(".synopsis-content"))
+            .altTitles(document.selectFirst("p.comic-alt-title")?.text()?.split(",").orEmpty(), "Judul alternatif")
+            .build(),
+    )
 
     private fun parseChapters(document: Document): List<SChapter> = document.select(".chapter-grid a.ch-grid-item").map { element ->
-        SChapter.create().apply {
-            setUrlWithoutDomain(element.absUrl("href"))
-            name = element.text()
-            chapter_number = element.attr("data-chapter").toFloatOrNull() ?: -1f
-        }
+        SChapter(
+            url = getUrlWithoutDomain(element.absUrl("href")),
+            name = element.text(),
+            chapterNumber = element.attr("data-chapter-sort").toFloatOrNull() ?: -1f,
+        )
+    }
+
+    override val supportsRelatedMangas = true
+
+    override suspend fun getRelatedMangaList(manga: SManga): List<SManga> {
+        val document = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
+        return document.select("section[aria-label=\"Komik terkait\"] article.comic-card").map(::mangaFromCard)
     }
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val document = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
-        return document.select("div.page-container[data-url]").mapIndexed { index, element ->
-            Page(index, imageUrl = element.absUrl("data-url"))
+        val chapterUrl = getChapterUrl(chapter)
+        val document = client.get(chapterUrl, Fetch.DOCUMENT).asJsoup()
+        val readerAccess = document.selectFirst("script:containsData(__READER_ACCESS =)")!!.data()
+            .let { READER_ACCESS_REGEX.find(it)!!.groupValues[1] }
+            .parseAs<ReaderAccessDto>()
+        val endpoint = baseUrl.toHttpUrl().resolve(readerAccess.endpoint)!!
+        val fetch = Fetch.XHR.from(chapterUrl)
+        suspend fun access(body: ReaderAccessRequest) = client.post(endpoint, readerAccessHeaders, fetch, body.toJsonRequestBody())
+            .parseAs<ReaderAccessResponse>()
+
+        var response = access(ReaderAccessRequest(sid, readerAccess.page, grant))
+        response.challenge?.let { challenge ->
+            response = access(
+                ReaderAccessRequest(
+                    sid = sid,
+                    page = readerAccess.page,
+                    token = "",
+                    ticket = challenge.ticket,
+                    nonce = solveChallenge(challenge.seed, challenge.difficulty),
+                ),
+            )
         }
+        response.grant?.let { grant = it.token }
+
+        val images = response.resources?.let { decryptResources(it, readerAccess.page) }
+            ?: throw Exception("Gagal memuat gambar, coba lagi")
+        return images.mapIndexed { index, url ->
+            Page(index, imageUrl = url)
+        }
+    }
+
+    private fun decryptResources(resources: String, pageToken: String): List<String> {
+        val key = pageToken.substringAfterLast('.')
+        require(resources.startsWith("2."))
+
+        val array = Base64.decode(resources.drop(2), Base64.URL_SAFE or Base64.NO_WRAP)
+            .xorInPlace(key.decodeHex())
+            .decodeToString()
+            .parseAs<JsonElement>()
+            .array
+
+        val bases = array[0].array.map { it.string }
+        return array[1].array.map { bases[it.array[0].int] + it.array[1].string }
+    }
+
+    private fun solveChallenge(seed: String, difficulty: Int): String = generateSequence(0L) { it + 1 }
+        .first { nonce -> "$seed$nonce".sha256().leadingZeroBits() >= difficulty }
+        .toString()
+
+    private fun ByteArray.leadingZeroBits(): Int {
+        val index = indexOfFirst { it != 0.toByte() }
+        if (index == -1) return size * 8
+        return index * 8 + Integer.numberOfLeadingZeros(this[index].toInt() and 0xFF) - 24
     }
 
     override val supportsFilterFetching: Boolean get() = true
@@ -129,7 +217,9 @@ abstract class Cgbum : KeiSource() {
 
     override fun getFilterList(data: JsonElement?): FilterList = FilterList(
         buildList {
-            add(Filter.Header("Filter diabaikan saat mencari judul"))
+            add(Filter.Header("Saat mencari judul, hanya Urutkan pencarian yang dipakai"))
+            add(SearchSortFilter())
+            add(Filter.Separator())
             add(SortFilter())
             add(StatusFilter())
             add(TypeFilter())
@@ -137,7 +227,14 @@ abstract class Cgbum : KeiSource() {
         },
     )
 
+    private fun parseStatus(status: String?): SManga.Status = when (status?.lowercase()) {
+        "ongoing" -> SManga.Status.ONGOING
+        "tamat" -> SManga.Status.COMPLETED
+        else -> SManga.Status.UNKNOWN
+    }
+
     companion object {
         private val MANGA_PATHS = setOf("komik", "baca")
+        private val READER_ACCESS_REGEX = Regex("""__READER_ACCESS\s*=\s*(\{.*?\});""")
     }
 }

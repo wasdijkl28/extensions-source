@@ -6,15 +6,14 @@ plugins {
 
 keiyoushi {
     name = "Siyah Melek"
-    versionCode = 1
+    versionCode = 2
     contentWarning = ContentWarning.NSFW
-    libVersion = "1.6"
     theme = "initmanga"
 
     source {
         lang = "tr"
         baseUrl {
-            custom("https://siyahmelek.my")
+            custom("https://siyahmelek.help")
         }
         versionId = 2
     }

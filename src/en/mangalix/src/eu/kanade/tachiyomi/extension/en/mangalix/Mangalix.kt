@@ -1,22 +1,20 @@
 package eu.kanade.tachiyomi.extension.en.mangalix
 
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.string
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -34,12 +32,12 @@ abstract class Mangalix : KeiSource() {
         rateLimit(2) { it.host == host }
     }
 
-    override suspend fun getPopularManga(page: Int): MangasPage = MangasPage(
+    override suspend fun getPopularMangaList(page: Int): MangasPage = MangasPage(
         loadCatalog().map { it.toSManga(baseUrl) },
         hasNextPage = false,
     )
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = MangasPage(
+    override suspend fun getLatestMangaList(page: Int): MangasPage = MangasPage(
         loadCatalog()
             .sortedByDescending(MangaDto::latestTimestamp)
             .map { it.toSManga(baseUrl) },
@@ -88,45 +86,35 @@ abstract class Mangalix : KeiSource() {
 
     override fun getMangaUrl(manga: SManga): String = "$baseUrl/manga/${manga.url}"
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
+    ): SMangaUpdate {
         val slug = manga.url
 
-        val updatedManga = if (fetchDetails) {
-            async {
-                loadCatalog().firstOrNull { it.slug == slug }?.toSManga(baseUrl) ?: manga
-            }
-        } else {
-            null
-        }
-
-        val updatedChapters = if (fetchChapters) {
-            async {
-                readChapters(slug).distinctBy { it.id to it.number }.map { chapter ->
-                    SChapter.create().apply {
-                        val number = chapter.number.toString().removeSuffix(".0")
-                        url = chapter.id
-                        memo = buildJsonObject {
-                            put("slug", slug)
-                            put("number", number)
+        return SMangaUpdate(
+            manga = { if (fetchDetails) loadCatalog().firstOrNull { it.slug == slug }?.toSManga(baseUrl) ?: manga else manga },
+            chapters = {
+                if (fetchChapters) {
+                    readChapters(slug).distinctBy { it.id to it.number }.map { chapter ->
+                        SChapter.create().apply {
+                            val number = chapter.number.toString().removeSuffix(".0")
+                            url = chapter.id
+                            memo = buildJsonObject {
+                                put("slug", slug)
+                                put("number", number)
+                            }
+                            name = chapter.title.ifBlank { "Chapter $number" }
+                            chapterNumber = chapter.number.toFloat()
+                            dateUpload = chapter.releaseDate.toMangaTimestamp()
                         }
-                        name = chapter.title.ifBlank { "Chapter $number" }
-                        chapter_number = chapter.number.toFloat()
-                        date_upload = chapter.releaseDate.toMangaTimestamp()
                     }
+                } else {
+                    chapters
                 }
-            }
-        } else {
-            null
-        }
-
-        SMangaUpdate(
-            manga = updatedManga?.await() ?: manga,
-            chapters = updatedChapters?.await() ?: chapters,
+            },
         )
     }
 

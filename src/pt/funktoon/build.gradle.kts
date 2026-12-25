@@ -1,0 +1,25 @@
+import io.github.keiyoushi.gradle.api.ContentWarning
+
+plugins {
+    alias(kei.plugins.extension)
+}
+
+keiyoushi {
+    name = "Funktoon"
+    versionCode = 2
+    contentWarning = ContentWarning.MIXED
+
+    source {
+        lang = "pt-BR"
+        baseUrl = "https://funktoon.com"
+    }
+
+    deeplink {
+        host("funktoon.com")
+        host("www.funktoon.com")
+        path("/serie/..*")
+        path("/categorias/..*")
+        path("/vitrine/..*")
+        path("/perfil/..*")
+    }
+}

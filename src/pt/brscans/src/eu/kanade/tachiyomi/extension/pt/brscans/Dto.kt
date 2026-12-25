@@ -1,7 +1,8 @@
 package eu.kanade.tachiyomi.extension.pt.brscans
 
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.utils.MarkdownDescription
 import keiyoushi.utils.tryParse
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -19,20 +20,23 @@ class ManhwaDto(
     private val title: String,
     private val description: String? = null,
     @SerialName("original_title") private val originalTitle: String? = null,
+    private val status: String? = null,
     private val thumbnail: ImagesDto? = null,
     val chapters: List<ChapterDto> = emptyList(),
 ) {
     fun toSManga() = SManga.create().apply {
         url = "/manga/$id"
         title = this@ManhwaDto.title
-        description = buildString {
-            this@ManhwaDto.description?.let(::append)
-            if (!originalTitle.isNullOrBlank() && !originalTitle.equals(title, ignoreCase = true)) {
-                if (isNotEmpty()) append("\n\n")
-                append("Título original: ", originalTitle)
-            }
-        }.ifEmpty { null }
-        thumbnail_url = thumbnail?.original
+        description = MarkdownDescription.Builder()
+            .description(this@ManhwaDto.description)
+            .field("Título original", originalTitle?.takeUnless { it.equals(title, ignoreCase = true) })
+            .build()
+        status = when (this@ManhwaDto.status) {
+            "ongoing" -> SManga.Status.ONGOING
+            "completed" -> SManga.Status.COMPLETED
+            else -> SManga.Status.UNKNOWN
+        }
+        thumbnailUrl = thumbnail?.original
     }
 }
 
@@ -45,8 +49,8 @@ class ChapterDto(
     fun toSChapter(mangaUrl: String, variant: Variant) = SChapter.create().apply {
         url = "$mangaUrl/chapter/$id?variant=${variant.key}"
         name = title
-        scanlator = variant.label
-        date_upload = Instant.tryParse(createdAt)
+        scanlators = listOfNotNull(variant.label)
+        dateUpload = Instant.tryParse(createdAt)
     }
 }
 

@@ -1,114 +1,88 @@
 package eu.kanade.tachiyomi.extension.all.lunaranime
 
-import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.source.model.Filter
+import android.util.Base64
+import androidx.preference.PreferenceScreen
+import androidx.preference.SwitchPreferenceCompat
+import app.cash.quickjs.QuickJsException
+import eu.kanade.tachiyomi.network.HttpException
+import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.asJsoup
-import keiyoushi.utils.getTurnstileToken
+import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonRequestBody
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
-import okhttp3.Request
-import java.util.concurrent.ConcurrentHashMap
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import kotlin.time.Clock
 
 @Source
-abstract class LunarAnime : KeiSource() {
-    private val internalLang: String = when (lang) {
-        "pt-BR" -> "pt-br"
-        else -> lang
+abstract class LunarAnime :
+    KeiSource(),
+    ConfigurableSource {
+    private val preferences by getPreferencesLazy()
+
+    override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        SwitchPreferenceCompat(screen.context).apply {
+            key = PREF_AUTO_UNLOCK
+            title = "Auto-unlock with ad points"
+            summary = "Earn free ad points and unlock points-locked chapters automatically"
+            setDefaultValue(false)
+        }.let(screen::addPreference)
     }
-
-    private val apiurlHost by lazy { API_URL.toHttpUrl().host }
-    private val cdnurlHost by lazy { CDN_URL.toHttpUrl().host }
-
-    private val serenity by lazy { LunarSerenity(API_URL, id) }
-
-    private class Clearance(val thumbprint: String, val expiresAt: Long)
-
-    private val clearances = ConcurrentHashMap<String, Clearance>()
-
-    private fun hasClearance(slug: String): Boolean {
-        val clearance = clearances[slug] ?: return false
-        return clearance.thumbprint == serenity.thumbprint && clearance.expiresAt > System.currentTimeMillis()
-    }
-
-    private fun markCleared(slug: String, ttlSeconds: Long?) {
-        val ttlMs = ((ttlSeconds ?: DEFAULT_CLEARANCE_TTL_S) - CLEARANCE_MARGIN_S).coerceAtLeast(0) * 1000
-        clearances[slug] = Clearance(serenity.thumbprint, System.currentTimeMillis() + ttlMs)
-    }
-
-    private var cachedSiteKey: String? = null
-
-    private suspend fun siteKey(): String {
-        cachedSiteKey?.let { return it }
-        val key = runCatching {
-            client.get("$API_URL/api/captcha/config".toHttpUrl(), Fetch.XHR)
-                .parseAs<LunarCaptchaConfig>()
-                .readerPrimarySitekey
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: FALLBACK_SITE_KEY
-        cachedSiteKey = key
-        return key
-    }
-
-    private suspend fun solveTurnstile(): String = getTurnstileToken(url = baseUrl, siteKey = siteKey())
 
     override fun OkHttpClient.Builder.configureClient() = this
-        .addInterceptor(serenity.interceptor())
-        .addInterceptor { chain ->
-            val request = chain.request()
-            val url = request.url.toString()
-            if (url.contains(cdnurlHost)) {
-                val newRequest = request.newBuilder()
-                    .header("Referer", "$baseUrl/")
-                    .build()
-                chain.proceed(newRequest)
-            } else {
-                chain.proceed(request)
-            }
-        }
-        .rateLimit(2) { it.host == apiurlHost || it.host == cdnurlHost }
+        .addInterceptor(::authorize)
+        .addInterceptor(VeilInterceptor(CDN_HOST))
+        .rateLimit(2) { it.host == API_HOST }
+        .rateLimit(4) { it.host == CDN_HOST }
 
-    private val crypto by lazy { LunarDecryptor(serenity) }
+    private fun authorize(chain: Interceptor.Chain): Response {
+        val request = chain.request()
+        val token = client.cookieJar.loadForRequest(request.url).firstOrNull { it.name == AUTHORIZATION }?.value
+        if (request.url.host != API_HOST || token == null) return chain.proceed(request)
+        return chain.proceed(request.newBuilder().header(AUTHORIZATION, token).build())
+    }
 
-    // ============================== Popular ===============================
+    override suspend fun getPopularMangaList(page: Int): MangasPage = getSearchMangaList(page, "", SortFilter.POPULAR)
 
-    override suspend fun getPopularManga(page: Int): MangasPage = getSearchMangaList(page, "", FilterList())
-
-    // =============================== Latest ===============================
-
-    override suspend fun getLatestUpdates(page: Int): MangasPage {
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
         val url = API_URL.toHttpUrl().newBuilder().apply {
             addPathSegments("api/manga/recent")
             addQueryParameter("page", page.toString())
             addQueryParameter("limit", "30")
 
             if (lang != "all") {
-                addQueryParameter("language", internalLang)
+                addQueryParameter("language", lang)
             }
         }.build()
 
         val result = client.get(url, Fetch.XHR).parseAs<LunarRecentResponse>()
         return MangasPage(
-            mangas = result.mangas.map { it.toSManga() },
+            mangas = result.mangas.filter { it.slug.isNotEmpty() }.map { it.toSManga() },
             hasNextPage = (result.page * result.limit) < result.totalCount,
         )
     }
-
-    // =============================== Search ===============================
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val url = API_URL.toHttpUrl().newBuilder().apply {
@@ -120,49 +94,48 @@ abstract class LunarAnime : KeiSource() {
             }
 
             if (lang != "all") {
-                addQueryParameter("language", internalLang)
+                addQueryParameter("language", lang)
             }
 
             filters.forEach { filter ->
                 when (filter) {
-                    is StatusFilter -> filter.toValue()?.let { addQueryParameter("status", it) }
-                    is TypeFilter -> filter.toValue()?.let { addQueryParameter("country", it) }
-                    is LanguageFilter -> filter.toValue()?.let { addQueryParameter("language", it) }
-                    is YearFilter -> {
-                        val year = filter.state
-                        if (year.isNotBlank() && year.toIntOrNull() != null) {
-                            addQueryParameter("year", year)
-                        }
+                    is SortFilter -> {
+                        addQueryParameter("sort", filter.toUriPart())
+                        addQueryParameter("order", if (filter.state?.ascending == true) "asc" else "desc")
                     }
+                    is StatusFilter -> filter.toUriPart()?.let { addQueryParameter("status", it) }
+                    is TypeFilter -> filter.toUriPart()?.let { addQueryParameter("country", it) }
+                    is FormatFilter -> filter.toUriPart()?.let { addQueryParameter("format", it) }
+                    is ContentFilter -> filter.toUriPart()?.let { addQueryParameter("content", it) }
+                    is LanguageFilter -> filter.toUriPart()?.let { addQueryParameter("language", it) }
+                    is YearFilter -> filter.state.toIntOrNull()?.let { addQueryParameter("year", it.toString()) }
                     is GenreFilter -> {
-                        val genres = filter.toGenres()
-                        if (genres.isNotEmpty()) {
-                            addQueryParameter("genres", genres.joinToString(","))
-                        }
+                        filter.included.takeIf { it.isNotEmpty() }?.let { addQueryParameter("genres", it.joinToString(",")) }
+                        filter.excluded.takeIf { it.isNotEmpty() }?.let { addQueryParameter("exclude_genres", it.joinToString(",")) }
                     }
                     else -> {}
                 }
             }
-            addQueryParameter("sort", "relevance")
         }.build()
 
         val result = client.get(url, Fetch.XHR).parseAs<LunarSearchResponse>()
         return MangasPage(
-            mangas = result.manga.map { it.toSManga() },
+            // The site lists blank placeholder rows
+            mangas = result.manga.filter { it.slug.isNotEmpty() }.map { it.toSManga() },
             hasNextPage = result.page < result.totalPages,
         )
     }
 
-    // =========================== Manga Details ============================
-
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
+        if (url.host != baseUrl.toHttpUrl().host) return null
         val segments = url.pathSegments.filter { it.isNotEmpty() }
         if (segments.size < 2 || segments[0] != "manga") return null
 
-        return fetchMangaDetails(segments[1])
+        val manga = SManga.create().apply { this.url = "/manga/${segments[1]}" }
+        return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga()
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
@@ -171,8 +144,8 @@ abstract class LunarAnime : KeiSource() {
         val slug = manga.url.substringAfterLast("/")
 
         return SMangaUpdate(
-            manga = if (fetchDetails) fetchMangaDetails(slug) else manga,
-            chapters = if (fetchChapters) fetchChapterList(slug) else chapters,
+            manga = { if (fetchDetails) fetchMangaDetails(slug) else manga },
+            chapters = { if (fetchChapters) fetchChapterList(slug) else chapters },
         )
     }
 
@@ -185,151 +158,208 @@ abstract class LunarAnime : KeiSource() {
         return client.get(url, Fetch.XHR).parseAs<LunarMangaResponse>().manga.toSManga()
     }
 
-    // ============================== Chapters ==============================
+    override val supportsRelatedMangas = true
 
-    override fun getChapterUrl(chapter: SChapter): String {
-        val url = chapter.url.substringBefore("?")
-        return baseUrl + url
+    override suspend fun getRelatedMangaList(manga: SManga): List<SManga> {
+        val url = API_URL.toHttpUrl().newBuilder()
+            .addPathSegments("api/manga")
+            .addPathSegment(manga.url.substringAfterLast("/"))
+            .addPathSegment("similar")
+            .addQueryParameter("limit", "18")
+            .build()
+        return client.get(url, Fetch.XHR).parseAs<LunarSimilarResponse>().data.map { it.toSManga() }
     }
+
+    override fun getChapterUrl(chapter: SChapter): String = (baseUrl + chapter.url).toHttpUrl().newBuilder()
+        .query(null)
+        .build()
+        .toString()
 
     private suspend fun fetchChapterList(slug: String): List<SChapter> {
         val passwordUrl = API_URL.toHttpUrl().newBuilder()
             .addPathSegments("api/manga/password/info")
             .addPathSegment(slug)
             .build()
-        val passwordInfo = client.get(passwordUrl, Fetch.XHR).parseAs<LunarPasswordInfoResponse>()
-
         val requestUrl = API_URL.toHttpUrl().newBuilder()
             .addPathSegments("api/manga")
             .addPathSegment(slug)
             .build()
-        val result = client.get(requestUrl, Fetch.XHR).parseAs<LunarChapterListResponse>()
+        val (passwordInfo, result) = coroutineScope {
+            val passwordInfo = async { client.get(passwordUrl, Fetch.XHR).parseAs<LunarPasswordInfoResponse>() }
+            val result = async { client.get(requestUrl, Fetch.XHR).parseAs<LunarChapterListResponse>() }
+            passwordInfo.await() to result.await()
+        }
 
         return result.data.filter {
-            lang == "all" || it.language == internalLang
+            lang == "all" || it.language == lang
         }.map { chapter ->
             val isLocked = passwordInfo.hasSeriesPassword ||
                 passwordInfo.chapterPasswords.any {
                     it.chapterNumber == chapter.chapter && (it.language == null || it.language == chapter.language)
                 }
-            chapter.toSChapter(slug, isLocked)
+            chapter.toSChapter(slug, isLocked, showLanguage = lang == "all")
         }.reversed()
-    }
-
-    // =============================== Pages ================================
-
-    private suspend fun viewChapter(slug: String, number: String, lang: String) {
-        val ratingUrl = "$API_URL/api/manga/rating/status/$slug/$number"
-        val ratingResp = client.get(ratingUrl, Fetch.XHR, ensureSuccess = false)
-        ratingResp.close()
-
-        val body = ViewRequestBody(slug, number, lang).toJsonRequestBody()
-        val viewUrl = "$API_URL/api/manga/chapter/view"
-        val viewResp = client.post(viewUrl, Fetch.XHR, body, ensureSuccess = false)
-        viewResp.close()
     }
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val chapterUrl = (baseUrl + chapter.url).toHttpUrl()
-        val language = chapterUrl.queryParameter("lang") ?: "en"
+        val lock = readChapter(chapterUrl).let { it.lock ?: return it.pages }
+        val price = lock.price ?: 0
+        if (!autoUnlock) {
+            val balance = lock.balance?.let { ", balance $it" }.orEmpty()
+            error(
+                "This chapter is unlocked with ad points (price $price$balance). " +
+                    "Turn on \"Auto-unlock with ad points\" in the extension settings, or unlock it in WebView.",
+            )
+        }
         val (slug, chapterNumber) = chapterUrl.pathSegments.takeLast(2)
-
-        val seeds = crypto.extractSeeds(client.get(chapterUrl, Fetch.DOCUMENT).asJsoup())
-
-        // Required requests or fake images are returned
-        viewChapter(slug, chapterNumber, language)
-
-        val token = if (hasClearance(slug)) null else solveTurnstile()
-        var result = fetchChapter(seeds, slug, chapterNumber, language, token)
-
-        if (result.needsRevalidation()) {
-            clearances.remove(slug)
-            serenity.reset()
-            result = fetchChapter(seeds, slug, chapterNumber, language, solveTurnstile())
-        }
-
-        if (result.needsRevalidation()) {
-            error("Could not load images. Open in WebView and try again.")
-        }
-
-        markCleared(slug, result.cacheTtl)
-
-        return result.data.images.mapIndexed { index, imageUrl ->
-            Page(index, chapter.url, imageUrl)
-        }
+        unlock(slug, chapterNumber, chapterUrl.language, price, lock.balance ?: 0)
+        return readChapter(chapterUrl).pages.ifEmpty { error("Unlocked, but the chapter did not load. Open it in WebView.") }
     }
 
-    private suspend fun fetchChapter(
-        seeds: LunarSeeds,
-        slug: String,
-        chapterNumber: String,
-        language: String,
-        turnstileToken: String?,
-    ): LunarPageListDecrypted {
-        val minted = crypto.mint(seeds, slug, chapterNumber)
+    // The pages, none when they are out of reach, or the lock to open with points
+    private class Reading(val pages: List<Page>, val lock: LunarLock? = null)
 
-        val url = API_URL.toHttpUrl().newBuilder()
-            .addPathSegments("api/manga/r")
-            .addPathSegment(minted.token)
-            .apply { if (language != "en") addQueryParameter("language", language) }
-            .build()
+    private val readerMutex = Mutex()
 
-        val requestHeaders = headersBuilder().apply {
-            if (turnstileToken != null) {
-                set("Catch-Me-If-You-Can-Monkey", turnstileToken)
-                set("Which-Monkey", "turnstile")
+    private var readerTab: ReaderTab? = null
+
+    private suspend fun readChapter(url: HttpUrl): Reading = readerMutex.withLock {
+        val tab = readerTab?.takeUnless { it.closed } ?: ReaderTab(client, baseUrl, headers["User-Agent"]!!, API_HOST, READER_PATHS).also { readerTab = it }
+        tab.visit(url.toString()) { readPages(url.language) }
+    }
+
+    private val HttpUrl.language get() = queryParameter("lang") ?: "en"
+
+    private suspend fun ReaderTab.Visit.readPages(language: String): Reading {
+        var reader: ReaderModule? = null
+        while (true) {
+            val answer = next()
+            when {
+                answer.url.host != API_HOST -> {
+                    if (answer.code >= 400) throw HttpException(answer.code)
+                    reader = ReaderModule.from(answer.body.asJsoup(baseUrl)) { client.get(answer.url.resolve(it)!!, Fetch.SCRIPT).body.string() }
+                }
+                answer.url.encodedPath.startsWith(ACCOUNT_PATH) -> if (answer.body.parseAs<LunarAccountOnly>().isAccountOnly) error(LOGIN_MESSAGE)
+                answer.code == 200 -> readList(answer, reader ?: error(SITE_CHANGED), language)?.let { return Reading(it) }
+                else -> readRefusal(answer)?.let { return it }
             }
-        }.build()
-
-        val sessionData = client.get(url, requestHeaders, Fetch.XHR).parseAs<LunarPageListResponse>()
-            .data?.sessionData
-            ?: error("session_data is empty")
-
-        return crypto.unpack(sessionData, seeds, minted.nonce).parseAs<LunarPageListDecrypted>()
+        }
     }
 
-    private fun LunarPageListDecrypted.needsRevalidation(): Boolean {
-        val images = data.images
-        return cacheStatus == "revalidate" ||
-            images.isEmpty() ||
-            images.all { it.contains(DECOY_PATH) }
+    // Null when the page is about to ask for its list again
+    private fun readList(answer: ReaderTab.Answer, reader: ReaderModule, language: String): List<Page>? {
+        val list = try {
+            reader.open(answer.url.pathSegments.last(), answer.body)
+        } catch (e: QuickJsException) {
+            throw IllegalStateException(SITE_CHANGED, e)
+        }
+        if (list.isComingSoon) return emptyList()
+        if (list.isRenewed) return null
+        if (!list.isChapter) error("The site did not send the pages of this chapter, try again later")
+        // The page falls back to English when the chapter is gone in its language
+        if (list.language != language) return emptyList()
+        val apiUrl = API_URL.toHttpUrl()
+        return list.pages.mapIndexed { index, page ->
+            val veil = page.veil?.let { apiUrl.resolve(it) }
+            Page(index, imageUrl = apiUrl.resolve(page.url)!!.newBuilder().fragment(veil?.toString()).build().toString())
+        }
     }
 
-    override fun getImageRequest(page: Page): Request {
-        val imageHeaders = headersBuilder()
-            .set("Referer", baseUrl + page.url)
-            .build()
-        return GET(page.imageUrl!!, imageHeaders)
+    // Null when the page is about to ask again
+    private fun readRefusal(answer: ReaderTab.Answer): Reading? {
+        if (answer.code == 404) error(LOGIN_MESSAGE)
+        if (answer.code != 403) throw HttpException(answer.code)
+        val refusal = answer.body.parseAs<LunarRefusal>()
+        return when {
+            refusal.pointsLock != null -> Reading(emptyList(), refusal.pointsLock)
+            refusal.needsAccount -> error(LOGIN_MESSAGE)
+            refusal.needsPassword -> error("This chapter needs a password, enter it in WebView")
+            refusal.isTokenRefused -> null
+            refusal.message != null -> error(refusal.message)
+            else -> Reading(emptyList())
+        }
     }
 
-    // ============================== Filters ===============================
-
-    override fun getFilterList(data: JsonElement?): FilterList {
-        val filters = mutableListOf<Filter<*>>(
-            StatusFilter(),
-            TypeFilter(),
-        )
-
-        if (lang == "all") {
-            filters.add(LanguageFilter())
+    private suspend fun unlock(slug: String, chapter: String, language: String, price: Int, balance: Int) {
+        var points = balance
+        var attempts = 0
+        while (points < price) {
+            if (attempts++ >= MAX_EARN_ATTEMPTS) error("Not enough ad points yet ($points of $price). Try again shortly.")
+            val earned = earnPoints()
+            if (earned == null || earned <= points) error("Could not earn ad points right now ($points of $price). Try again shortly.")
+            points = earned
         }
 
-        filters.addAll(
-            listOf(
-                YearFilter(),
-                GenreFilter(),
-            ),
-        )
-
-        return FilterList(filters)
+        val buyUrl = API_URL.toHttpUrl().newBuilder().addPathSegments("api/points-lock/buy").build()
+        val body = LunarBuyBody("manga", slug, chapter, language).toJsonRequestBody()
+        val result = client.post(buyUrl, Fetch.XHR, body, ensureSuccess = false).parseAs<LunarBuyResponse>()
+        if (!result.success) error(result.error ?: "Could not unlock this chapter")
     }
+
+    private suspend fun earnPoints(): Int? {
+        val grantUrl = baseUrl.toHttpUrl().newBuilder().addPathSegments("px/q").addQueryParameter("p", "1").build()
+        val report = "$AD_ZONE:${Clock.System.now().toEpochMilliseconds()}".toRequestBody(TEXT_MEDIA_TYPE)
+        val grant = client.post(grantUrl, Fetch.XHR, report, ensureSuccess = false).use { response ->
+            if (!response.isSuccessful) return null
+            decodeGrant(response.body.string())
+        } ?: return null
+
+        val heartbeatUrl = API_URL.toHttpUrl().newBuilder().addPathSegments("api/presence/heartbeat").build()
+        val banked = client.post(heartbeatUrl, Fetch.XHR, LunarHeartbeatBody(grant).toJsonRequestBody(), ensureSuccess = false).use { it.code }
+        if (banked == 401) error(LOGIN_MESSAGE)
+        if (banked !in 200..299) return null
+
+        val pointsUrl = API_URL.toHttpUrl().newBuilder().addPathSegments("api/ads/points").build()
+        return client.get(pointsUrl, Fetch.XHR).parseAs<LunarAdPoints>().points
+    }
+
+    private fun decodeGrant(raw: String): String? {
+        val bytes = Base64.decode(raw.trim(), Base64.DEFAULT)
+        if (bytes.size < 4) return null
+        val decoded = CharArray(bytes.size) { i ->
+            val key = if (i < 4) 0 else bytes[(i - 4) % 4].toInt() and 0xFF
+            ((bytes[i].toInt() and 0xFF) xor key).toChar()
+        }
+        return GRANT_REGEX.find(String(decoded))?.value
+    }
+
+    override val supportsFilterFetching = true
+
+    override suspend fun fetchFilterData(): JsonElement {
+        val url = API_URL.toHttpUrl().newBuilder().addPathSegments("api/manga/search/facets").build()
+        return client.get(url, Fetch.XHR).parseAs<JsonElement>()
+    }
+
+    override fun getFilterList(data: JsonElement?): FilterList = FilterList(
+        buildList {
+            add(SortFilter())
+            add(StatusFilter())
+            add(TypeFilter())
+            add(FormatFilter())
+            add(ContentFilter())
+            if (lang == "all") add(LanguageFilter())
+            add(YearFilter())
+            data?.parseAs<LunarFacetsDto>()?.tags?.takeIf { it.isNotEmpty() }?.let { tags -> add(GenreFilter(tags.map { it.name })) }
+        },
+    )
 
     companion object {
-        private const val API_URL = "https://api.lunarx.to"
-        private const val CDN_URL = "https://vault.lunarx.to"
-        private const val DECOY_PATH = "/api/cdn/p/"
-        private const val FALLBACK_SITE_KEY = "0x4AAAAAAEweOgJ6zfOKhkgq"
-        private const val DEFAULT_CLEARANCE_TTL_S = 300L
-        private const val CLEARANCE_MARGIN_S = 30L
+        private const val API_HOST = "api.lunarx.cz"
+        private const val API_URL = "https://$API_HOST"
+        private const val LOGIN_MESSAGE = "Log in via WebView to read chapters"
+        private const val CDN_HOST = "vault.lunarx.cz"
+        private const val SITE_CHANGED = "The site changed its reader, the extension needs an update"
+        private const val ACCOUNT_PATH = "/api/studio/account-only/manga/"
+        private val READER_PATHS = listOf(ACCOUNT_PATH, "/api/manga/r/")
+        private const val AD_ZONE = 11766012
+        private val TEXT_MEDIA_TYPE = "text/plain".toMediaType()
+
+        private const val AUTHORIZATION = "Authorization"
+        private const val PREF_AUTO_UNLOCK = "auto_unlock_points"
+        private const val MAX_EARN_ATTEMPTS = 3
+        private val GRANT_REGEX = Regex("""[0-9]{13}\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{43}""")
     }
+
+    private val autoUnlock get() = preferences.getBoolean(PREF_AUTO_UNLOCK, false)
 }

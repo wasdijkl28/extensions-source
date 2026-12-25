@@ -6,14 +6,13 @@ plugins {
 
 keiyoushi {
     name = "DamCoNuong"
-    versionCode = 20
+    versionCode = 24
     contentWarning = ContentWarning.NSFW
-    libVersion = "1.6"
 
     source {
         lang = "vi"
         baseUrl {
-            custom("https://damconuong.icu")
+            custom("https://damconuong.cafe")
         }
     }
 

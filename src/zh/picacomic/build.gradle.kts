@@ -6,9 +6,8 @@ plugins {
 
 keiyoushi {
     name = "Picacomic"
-    versionCode = 14
+    versionCode = 15
     contentWarning = ContentWarning.NSFW
-    libVersion = "1.6"
 
     source {
         name = "哔咔漫画"

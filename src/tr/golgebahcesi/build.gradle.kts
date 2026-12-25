@@ -6,17 +6,13 @@ plugins {
 
 keiyoushi {
     name = "Gölge Bahçesi"
-    versionCode = 2
+    versionCode = 4
     contentWarning = ContentWarning.SAFE
-    libVersion = "1.6"
+    theme = "golgebahcesi"
 
     source {
         lang = "tr"
         baseUrl = "https://golgebahcesi.com"
         versionId = 2
-    }
-
-    deeplink {
-        path("/manga/..*")
     }
 }

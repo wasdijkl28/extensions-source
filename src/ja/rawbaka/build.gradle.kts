@@ -6,9 +6,8 @@ plugins {
 
 keiyoushi {
     name = "RawBaka"
-    versionCode = 57
+    versionCode = 58
     contentWarning = ContentWarning.MIXED
-    libVersion = "1.6"
 
     source {
         lang = "ja"

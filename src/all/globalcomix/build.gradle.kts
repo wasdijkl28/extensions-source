@@ -6,9 +6,8 @@ plugins {
 
 keiyoushi {
     name = "GlobalComix"
-    versionCode = 2
+    versionCode = 4
     contentWarning = ContentWarning.MIXED
-    libVersion = "1.6"
 
     listOf(
         "sq", "ar", "bg", "bn", "pt-BR", "zh-Hans", "cs", "de", "da", "el",

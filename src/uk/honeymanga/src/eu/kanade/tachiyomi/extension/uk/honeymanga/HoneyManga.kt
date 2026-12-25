@@ -7,28 +7,30 @@ import androidx.preference.SwitchPreferenceCompat
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.boolean
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.string
 import keiyoushi.utils.toJsonRequestBody
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
+import kotlin.math.ceil
 
 @Source
 abstract class HoneyManga :
@@ -47,10 +49,10 @@ abstract class HoneyManga :
     }
 
     // ============================== Popular ===============================
-    override suspend fun getPopularManga(page: Int): MangasPage = makeCatalogRequest(page, "likes")
+    override suspend fun getPopularMangaList(page: Int): MangasPage = makeCatalogRequest(page, "likes")
 
     // =============================== Latest ===============================
-    override suspend fun getLatestUpdates(page: Int): MangasPage = makeCatalogRequest(page, "lastUpdated")
+    override suspend fun getLatestMangaList(page: Int): MangasPage = makeCatalogRequest(page, "lastUpdated")
 
     // =============================== Search ===============================
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
@@ -144,7 +146,7 @@ abstract class HoneyManga :
                 this.url = url.pathSegments[1]
             }
 
-            return getMangaUpdate(tmpManga, emptyList(), fetchDetails = true, fetchChapters = false).manga
+            return getMangaUpdate(tmpManga, emptyList(), fetchDetails = true, fetchChapters = false).manga()
         }
 
         return null
@@ -157,55 +159,55 @@ abstract class HoneyManga :
         "$baseUrl/book/${manga.url}"
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
+    ): SMangaUpdate {
         val mangaId = if (manga.url.contains("/book/")) { // old url compatibility
             manga.url.substringAfterLast('/')
         } else {
             manga.url
         }
 
-        val mangaAsync = async {
-            if (fetchDetails) {
-                val url = "$apiUrl/manga/$mangaId"
-                val data = client.get(url, Fetch.XHR).use { it.parseAs<CompleteMangaDto>() }
-                data.toSManga(imgUrl)
-            } else {
-                manga
-            }
-        }
+        return SMangaUpdate(
+            manga = {
+                if (fetchDetails) {
+                    val url = "$apiUrl/manga/$mangaId"
+                    val data = client.get(url, Fetch.XHR).use { it.parseAs<CompleteMangaDto>() }
+                    data.toSManga(imgUrl)
+                } else {
+                    manga
+                }
+            },
+            chapters = {
+                if (fetchChapters) {
+                    coroutineScope {
+                        val fetchedChapters = mutableListOf<SChapter>()
+                        val chaptersUrl = "$apiUrl/v3/comics/$mangaId/chapters?sortOrder=DESC&page=1&pageSize=$DEFAULT_CHAPTERS_REQUEST_SIZE"
+                        val hideLocked = hideLocked()
 
-        val chaptersAsync = async {
-            if (fetchChapters) {
-                val fetchedChapters = mutableListOf<SChapter>()
-                var page = 1
-                val chaptersUrl = "$apiUrl/v2/chapter/cursor-list"
-                val hideLocked = hideLocked()
+                        val data = client.get(chaptersUrl, Fetch.XHR).parseAs<ChapterResponse>()
+                        fetchedChapters.addAll(data.data.mapNotNull { it.toSChapter(hideLocked) })
 
-                do {
-                    val body = ChapterRequestBody(
-                        mangaId = mangaId,
-                        page = page,
-                        pageSize = 1000,
-                        sortOrder = "DESC",
-                    ).toJsonRequestBody()
-
-                    val data = client.post(chaptersUrl, Fetch.XHR, body).parseAs<ChapterResponse>()
-                    fetchedChapters.addAll(data.data.mapNotNull { it.toSChapter(hideLocked) })
-                    page++
-                } while (data.hasNextPage)
-
-                fetchedChapters
-            } else {
-                chapters
-            }
-        }
-
-        SMangaUpdate(mangaAsync.await(), chaptersAsync.await())
+                        if (data.total > DEFAULT_CHAPTERS_REQUEST_SIZE) {
+                            val totalPages = ceil(data.total.toDouble() / DEFAULT_CHAPTERS_REQUEST_SIZE).toInt().coerceAtLeast(2)
+                            val extra = (2..totalPages).map { page ->
+                                async {
+                                    val url = "$apiUrl/v3/comics/$mangaId/chapters?sortOrder=DESC&page=$page&pageSize=$DEFAULT_CHAPTERS_REQUEST_SIZE"
+                                    client.get(url, Fetch.XHR).parseAs<ChapterResponse>().data
+                                }
+                            }.awaitAll().flatten().mapNotNull { it.toSChapter(hideLocked) }
+                            fetchedChapters.addAll(extra)
+                        }
+                        fetchedChapters
+                    }
+                } else {
+                    chapters
+                }
+            },
+        )
     }
 
     // =============================== Pages ================================
@@ -223,8 +225,8 @@ abstract class HoneyManga :
         } else {
             chapter.url
         }
-        val url = "$apiUrl/chapter/frames/$chapterId"
-        return client.get(url, Fetch.XHR).use { it.parseAs<ChapterPages>().toPageList(imgUrl) }
+        val url = "$apiUrl/v3/chapters/$chapterId/frames"
+        return client.get(url, Fetch.XHR).parseAs<List<ChapterPages>>().map { it.toPage(imgUrl) }
     }
 
     // ============================= Filters ==============================
@@ -245,6 +247,7 @@ abstract class HoneyManga :
     companion object {
         private val cleanSearch = """[^\p{L}\d\s]""".toRegex()
         private const val DEFAULT_PAGE_SIZE = 30
+        private const val DEFAULT_CHAPTERS_REQUEST_SIZE = 1000
         private const val GENRES_PREF = "pref_genres_exclude"
         private const val GENRES_PREF_TITLE = "Приховані жанри"
         private const val GENRES_PREF_DIALOG = "Виберіть жанри які потрібно сховати"

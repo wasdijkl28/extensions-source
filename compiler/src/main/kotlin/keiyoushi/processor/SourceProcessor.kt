@@ -159,9 +159,9 @@ class SourceProcessor(
             return emptyList()
         }
 
-        // any overrides below HttpSource
+        // any overrides below HttpSource; findOverridee, as KSP leaves OVERRIDE out of modifiers for compiled (theme) declarations
         val overridden = annotated.getAllProperties()
-            .filter { Modifier.OVERRIDE in it.modifiers && Modifier.ABSTRACT !in it.modifiers }
+            .filter { it.findOverridee() != null && Modifier.ABSTRACT !in it.modifiers }
             .filter { prop ->
                 val owner = prop.parentDeclaration as? KSClassDeclaration
                 owner != null && owner.qualifiedName?.asString() != HTTP_SOURCE && owner.derivesFromHttpSource()
@@ -170,7 +170,7 @@ class SourceProcessor(
             .toSet()
             .plus(
                 annotated.getAllFunctions()
-                    .filter { it.simpleName.asString() == "fetchBaseUrls" && Modifier.OVERRIDE in it.modifiers }
+                    .filter { it.simpleName.asString() == "fetchBaseUrls" && it.findOverridee() != null }
                     .map { it.simpleName.asString() },
             )
 
@@ -287,14 +287,6 @@ class SourceProcessor(
             )
         }
 
-        if ("versionId" in overridden || "versionId" in ctorParams) {
-            logger.error(
-                "versionId is owned by the DSL; remove `versionId` from $className " +
-                    "(set 'versionId = …' in the source { } block if you need a specific value).",
-                node,
-            )
-        }
-
         if ("name" !in ctorParams && "name" in overridden) {
             logger.warn("name is provided by $className; the DSL name is used for metadata only.", node)
         }
@@ -357,10 +349,6 @@ class SourceProcessor(
                     .getter(FunSpec.getterBuilder().addStatement("return %S", source.lang).build())
                     .build(),
             )
-        }
-
-        if ("versionId" in overridden) {
-            logger.error("versionId is owned by the DSL; remove 'override val versionId' from $className (set 'versionId = …' in the source { } block)", node)
         }
 
         if ("id" in overridden) {

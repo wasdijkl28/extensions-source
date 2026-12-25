@@ -6,9 +6,8 @@ plugins {
 
 keiyoushi {
     name = "Comick (Unoriginal)"
-    versionCode = 7
+    versionCode = 10
     contentWarning = ContentWarning.MIXED
-    libVersion = "1.6"
 
     source {
         lang = "all"

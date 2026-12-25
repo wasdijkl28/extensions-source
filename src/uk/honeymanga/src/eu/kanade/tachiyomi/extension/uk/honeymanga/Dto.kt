@@ -1,8 +1,8 @@
 package eu.kanade.tachiyomi.extension.uk.honeymanga
 
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -40,7 +40,7 @@ class ResponseData(
 
         return SManga.create().apply {
             title = this@ResponseData.title
-            thumbnail_url = "$imageUrl/$posterId"
+            thumbnailUrl = "$imageUrl/$posterId"
             url = id // old format: "$baseUrl/book/$id"
         }
     }
@@ -62,22 +62,22 @@ class CompleteMangaDto(
 ) {
     fun toSManga(imageUrl: String): SManga = SManga.create().apply {
         title = this@CompleteMangaDto.title
-        thumbnail_url = "$imageUrl/$posterId"
+        thumbnailUrl = "$imageUrl/$posterId"
         url = id // old format: "$baseUrl/book/$id"
         description = this@CompleteMangaDto.description
-        genre = buildList {
+        genres = buildList {
             adult?.takeIf { it == "18+" }?.let { add(it) }
             add(type)
             addAll(genresAndTags.orEmpty())
-        }.joinToString()
+        }
         artist = artists?.joinToString()
         author = authors?.joinToString()
         status = when (titleStatus.orEmpty()) {
-            "Онґоїнґ" -> SManga.ONGOING
-            "Завершено" -> SManga.COMPLETED
-            "Покинуто" -> SManga.CANCELLED
-            "Призупинено" -> SManga.ON_HIATUS
-            else -> SManga.UNKNOWN
+            "Онґоїнґ" -> SManga.Status.ONGOING
+            "Завершено" -> SManga.Status.COMPLETED
+            "Покинуто" -> SManga.Status.CANCELLED
+            "Призупинено" -> SManga.Status.ON_HIATUS
+            else -> SManga.Status.UNKNOWN
         }
     }
 }
@@ -86,10 +86,8 @@ class CompleteMangaDto(
 @Serializable
 class ChapterResponse(
     val data: List<ChapterResponseList>,
-    private val cursorNext: JsonObject? = null, // Next page doesn't exist if it's null. Content doesn't matter
-) {
-    val hasNextPage: Boolean get() = cursorNext?.isEmpty() == false
-}
+    val total: Int,
+)
 
 @Serializable
 class ChapterResponseList(
@@ -110,13 +108,13 @@ class ChapterResponseList(
         val titleCheck = if (title in invalidTitles || title.contains("Розділ", ignoreCase = true)) "" else " $title"
         return SChapter.create().apply {
             url = id // old format: "$baseUrl/read/$id/$mangaId"
-            name = "${prefix}Том $volume - Розділ $chapterNum$suffix$titleCheck"
-            chapter_number = if (subChapterNum == 0) {
+            name = "${prefix}Том ${this@ChapterResponseList.volume} - Розділ $chapterNum$suffix$titleCheck"
+            chapterNumber = if (subChapterNum == 0) {
                 chapterNum.toFloat()
             } else {
                 chapterNum.toFloat() + (subChapterNum.toFloat() / 10f)
             }
-            date_upload = Instant.parseOrNull(lastUpdated)?.toEpochMilliseconds() ?: 0L
+            dateUpload = Instant.parseOrNull(lastUpdated)?.toEpochMilliseconds() ?: 0L
             memo = buildJsonObject {
                 put("locked", isMonetized)
                 put("mangaId", mangaId)
@@ -128,11 +126,10 @@ class ChapterResponseList(
 // ============================== Pages ===============================
 @Serializable
 class ChapterPages(
-    private val resourceIds: Map<Int, String>,
+    private val frameIndex: Int,
+    private val dataUrl: String,
 ) {
-    fun toPageList(imageUrl: String): List<Page> = resourceIds.map { (index, imageId) ->
-        Page(index = index, imageUrl = "$imageUrl/$imageId")
-    }
+    fun toPage(imgUrl: String): Page = Page(index = frameIndex, imageUrl = "$imgUrl${dataUrl.removePrefix("public-resources")}")
 }
 
 // ============================== Search Request ===============================
@@ -155,13 +152,4 @@ class SearchFilter(
     val filterBy: String,
     val filterOperator: String,
     val filterValue: List<String>,
-)
-
-// ============================== Chapter Request ===============================
-@Serializable
-class ChapterRequestBody(
-    val mangaId: String,
-    val page: Int,
-    val pageSize: Int,
-    val sortOrder: String,
 )

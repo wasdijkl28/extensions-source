@@ -8,11 +8,10 @@ keiyoushi {
     name = "Read Black Clover Manga Online"
     versionCode = 0
     contentWarning = ContentWarning.SAFE
-    libVersion = "1.6"
     theme = "mangacatalog"
 
     source {
         lang = "en"
-        baseUrl = "https://ww10.readblackclover.com"
+        baseUrl = "https://readblackclover.com"
     }
 }

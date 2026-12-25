@@ -2,19 +2,17 @@ package eu.kanade.tachiyomi.extension.vi.mimi
 
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.parseAs
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -31,7 +29,7 @@ abstract class MiMi : KeiSource() {
 
     // ============================== Popular ===============================
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
         val url = apiUrl.toHttpUrl().newBuilder()
             .addPathSegments("manga")
             .addQueryParameter("sort", "views")
@@ -43,7 +41,7 @@ abstract class MiMi : KeiSource() {
 
     // =============================== Latest ===============================
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage {
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
         val url = apiUrl.toHttpUrl().newBuilder()
             .addPathSegments("manga")
             .addQueryParameter("sort", "updated_at")
@@ -136,37 +134,33 @@ abstract class MiMi : KeiSource() {
         return "$baseUrl/manga/$mangaId/chapter/$chapterId"
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
+    ): SMangaUpdate {
         val id = manga.url.substringAfterLast("/")
 
-        val detailsDeferred = if (fetchDetails) {
-            async {
-                client.get("$apiUrl/manga/$id", Fetch.XHR).use {
-                    it.parseAs<MangaDto>().toSManga()
+        return SMangaUpdate(
+            manga = {
+                if (fetchDetails) {
+                    client.get("$apiUrl/manga/$id", Fetch.XHR).use {
+                        it.parseAs<MangaDto>().toSManga()
+                    }
+                } else {
+                    manga
                 }
-            }
-        } else {
-            null
-        }
-
-        val chaptersDeferred = if (fetchChapters) {
-            async {
-                client.get("$apiUrl/manga/$id/chapters", Fetch.XHR).use { response ->
-                    response.parseAs<List<ChapterDto>>().map { it.toSChapter(id) }
+            },
+            chapters = {
+                if (fetchChapters) {
+                    client.get("$apiUrl/manga/$id/chapters", Fetch.XHR).use { response ->
+                        response.parseAs<List<ChapterDto>>().map { it.toSChapter(id) }
+                    }
+                } else {
+                    chapters
                 }
-            }
-        } else {
-            null
-        }
-
-        SMangaUpdate(
-            manga = detailsDeferred?.await() ?: manga,
-            chapters = chaptersDeferred?.await() ?: chapters,
+            },
         )
     }
 

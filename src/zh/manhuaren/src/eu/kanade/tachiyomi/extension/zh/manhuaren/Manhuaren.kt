@@ -4,19 +4,19 @@ import android.os.Build
 import android.util.Base64
 import androidx.preference.EditTextPreference
 import androidx.preference.PreferenceScreen
-import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
+import keiyoushi.network.DEFAULT_CACHE_CONTROL
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonRequestBody
@@ -39,10 +39,10 @@ import java.security.spec.X509EncodedKeySpec
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Date
-import java.util.UUID
 import javax.crypto.Cipher
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.minutes
+import kotlin.uuid.Uuid
 
 @Source
 abstract class Manhuaren :
@@ -146,7 +146,7 @@ abstract class Manhuaren :
             listOf(
                 AnonyUserKey(encrypt(imei), "0"),
                 AnonyUserKey(encrypt(androidId), "2"),
-                AnonyUserKey(encrypt(UUID.randomUUID().toString()), "-1"),
+                AnonyUserKey(encrypt(Uuid.random().toString()), "-1"),
             ),
         )
 
@@ -288,7 +288,7 @@ abstract class Manhuaren :
         add("X-Yq-Yqci", yqci.toString())
         add("X-Yq-Key", userId)
         add("yq_is_anonymous", "1")
-        add("x-request-id", UUID.randomUUID().toString())
+        add("x-request-id", Uuid.random().toString())
         add("X-Yq-Yqpp", yqpp.toString())
     }
 
@@ -299,7 +299,7 @@ abstract class Manhuaren :
 
     private fun mangasPageParse(response: Response): MangasPage = response.parseAs<ManhuarenResponse<MangaListDto>>().response.toMangasPage()
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
         val url = baseHttpUrl.newBuilder()
             .addQueryParameter("subCategoryType", "0")
             .addQueryParameter("subCategoryId", "0")
@@ -311,7 +311,7 @@ abstract class Manhuaren :
         return mangasPageParse(myGet(url))
     }
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage {
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
         val url = baseHttpUrl.newBuilder()
             .addQueryParameter("subCategoryType", "0")
             .addQueryParameter("subCategoryId", "0")
@@ -350,7 +350,7 @@ abstract class Manhuaren :
         return mangasPageParse(myGet(url.build()))
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
@@ -375,7 +375,7 @@ abstract class Manhuaren :
                 .let { mangaIdRegex.find(it)?.groupValues?.get(1) }
             ?: return null
         val manga = SManga.create().apply { this.url = "/v1/manga/getDetail?mangaId=$id" }
-        return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga
+        return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga()
     }
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
@@ -392,7 +392,11 @@ abstract class Manhuaren :
             .set("Referer", "http://www.dm5.com/dm5api/")
             .build()
 
-        return GET(page.imageUrl!!, newHeaders)
+        return Request.Builder()
+            .url(page.imageUrl!!)
+            .headers(newHeaders)
+            .cacheControl(DEFAULT_CACHE_CONTROL)
+            .build()
     }
 
     override fun getFilterList(data: JsonElement?) = getFilters()

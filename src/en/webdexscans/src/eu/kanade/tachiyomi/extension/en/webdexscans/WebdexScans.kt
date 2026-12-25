@@ -4,22 +4,20 @@ import androidx.preference.CheckBoxPreference
 import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.boolean
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.string
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
 import okhttp3.Headers
 import okhttp3.HttpUrl
@@ -33,8 +31,8 @@ abstract class WebdexScans :
 
     private val preferences by getPreferencesLazy()
 
-    private val supabaseUrl = "https://nrqghtbdrdnoywxjkgkf.supabase.co/rest/v1"
-    private val supabaseApiKey = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im5ycWdodGJkcmRub3l3eGprZ2tmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzY4Njg4NDEsImV4cCI6MjA5MjQ0NDg0MX0.Gnrn33_LMxFA9m_OdCpybBZ-Cjcc5rdsJlD8Y9eOICg"
+    private val supabaseUrl = "https://apidb.webdexscans.com/rest/v1"
+    private val supabaseApiKey = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIiwiaWF0IjoxNzkyMzI5NzkxLCJleHAiOjE5NTAwMDk3OTF9.ub3n4yzBgZ1madOiy7R_QE5yOLRJISh8-C_wa0Ud8mQ"
 
     private val supabaseHeaders: Headers
         get() = headersBuilder()
@@ -45,11 +43,12 @@ abstract class WebdexScans :
 
     // ============================== Popular ==============================
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
         val offset = (page - 1) * 24
         val url = "$supabaseUrl/series".toHttpUrl().newBuilder()
             .addQueryParameter("select", "id,title,slug,cover_url")
             .addQueryParameter("order", "view_count.desc")
+            .addQueryParameter("status", "neq.draft")
             .addQueryParameter("offset", offset.toString())
             .addQueryParameter("limit", "24")
             .build()
@@ -64,16 +63,21 @@ abstract class WebdexScans :
 
     // ============================== Latest ===============================
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage {
-        val offset = (page - 1) * 24
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
         val url = "$supabaseUrl/series".toHttpUrl().newBuilder()
-            .addQueryParameter("select", "id,title,slug,cover_url")
-            .addQueryParameter("order", "updated_at.desc")
-            .addQueryParameter("offset", offset.toString())
-            .addQueryParameter("limit", "24")
+            .addQueryParameter("select", "id,title,slug,cover_url,chapters(created_at)")
+            .addQueryParameter("chapters.order", "created_at.desc")
+            .addQueryParameter("chapters.limit", "1")
+            .addQueryParameter("status", "neq.draft")
             .build()
 
-        return mangaListParse(client.get(url, supabaseHeaders, Fetch.XHR))
+        // The site orders Latest by newest chapter, but PostgREST cannot order a to-many
+        // embed (PGRST118), so the whole series list is sorted and paged here.
+        val sorted = client.get(url, supabaseHeaders, Fetch.XHR).parseAs<List<SearchSeriesDto>>()
+            .sortedByDescending { it.latestChapterTimestamp }
+        val offset = (page - 1) * 24
+        val pageItems = sorted.drop(offset).take(24)
+        return MangasPage(pageItems.map { it.toSManga(baseUrl) }, offset + pageItems.size < sorted.size)
     }
 
     // ============================== Search ===============================
@@ -101,6 +105,8 @@ abstract class WebdexScans :
         filters.firstInstanceOrNull<StatusFilter>()?.selected?.let {
             url.addQueryParameter("status", "eq.$it")
         }
+
+        url.addQueryParameter("status", "neq.draft")
 
         when (filters.firstInstanceOrNull<SortFilter>()?.selected) {
             "popular" -> url.addQueryParameter("order", "view_count.desc")
@@ -148,50 +154,34 @@ abstract class WebdexScans :
 
     // ============================== Updates ==============================
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
-        val seriesDeferred = if (fetchDetails) {
-            async {
-                val url = "$supabaseUrl/series".toHttpUrl().newBuilder()
-                    .addQueryParameter("id", "eq.${manga.url}")
-                    .addQueryParameter("select", "*,genres(name)")
-                    .build()
-                client.get(url, supabaseHeaders, Fetch.XHR).parseAs<List<SeriesInfo>>().firstOrNull()
-            }
-        } else {
-            null
-        }
+    ): SMangaUpdate = SMangaUpdate(
+        manga = details@{
+            if (!fetchDetails) return@details manga
+            val url = "$supabaseUrl/series".toHttpUrl().newBuilder()
+                .addQueryParameter("id", "eq.${manga.url}")
+                .addQueryParameter("select", "*,genres(name)")
+                .build()
+            client.get(url, supabaseHeaders, Fetch.XHR).parseAs<List<SeriesInfo>>().firstOrNull()?.toSManga(baseUrl) ?: manga
+        },
+        chapters = chapters@{
+            if (!fetchChapters) return@chapters chapters
+            val url = "$supabaseUrl/chapters".toHttpUrl().newBuilder()
+                .addQueryParameter("series_id", "eq.${manga.url}")
+                .addQueryParameter("select", "id,chapter_number,title,slug,created_at,is_premium,free_at,series(slug)")
+                .addQueryParameter("order", "chapter_number.desc")
+                .build()
+            val chapterInfos = client.get(url, supabaseHeaders, Fetch.XHR).parseAs<List<ChapterInfo>>()
+            if (chapterInfos.isEmpty()) return@chapters emptyList()
 
-        val chaptersDeferred = if (fetchChapters) {
-            async {
-                val url = "$supabaseUrl/chapters".toHttpUrl().newBuilder()
-                    .addQueryParameter("series_id", "eq.${manga.url}")
-                    .addQueryParameter("select", "id,chapter_number,title,slug,created_at,is_premium,free_at,series(slug)")
-                    .addQueryParameter("order", "chapter_number.desc")
-                    .build()
-                client.get(url, supabaseHeaders, Fetch.XHR).parseAs<List<ChapterInfo>>()
-            }
-        } else {
-            null
-        }
+            val seriesSlug = chapterInfos.first().seriesSlug
+                ?: manga.memo["slug"]?.string
+                ?: throw Exception("Failed to resolve series slug (try refreshing)")
 
-        val series = seriesDeferred?.await()
-        val chapterInfos = chaptersDeferred?.await()
-
-        val seriesSlug = series?.slug
-            ?: chapterInfos?.firstOrNull()?.seriesSlug
-            ?: manga.memo["slug"]?.string
-            ?: throw Exception("Failed to resolve series slug (try refreshing)")
-
-        val newManga = (series?.toSManga(baseUrl) ?: manga).apply {
-            updateSeriesSlug(seriesSlug)
-        }
-
-        val updatedChapters = if (fetchChapters && chapterInfos != null) {
             val showPremium = preferences.getBoolean(PREF_SHOW_PREMIUM, false)
             val filtered = if (showPremium) {
                 chapterInfos
@@ -199,15 +189,8 @@ abstract class WebdexScans :
                 chapterInfos.filterNot { it.isPremium() }
             }
             filtered.map { it.toSChapter(seriesSlug) }
-        } else {
-            chapters
-        }
-
-        SMangaUpdate(
-            manga = newManga,
-            chapters = updatedChapters,
-        )
-    }
+        },
+    )
 
     // =============================== Pages ===============================
 

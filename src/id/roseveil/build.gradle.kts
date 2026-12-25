@@ -8,12 +8,11 @@ keiyoushi {
     name = "Roseveil"
     versionCode = 0
     contentWarning = ContentWarning.MIXED
-    libVersion = "1.6"
     theme = "loneseal"
 
     source {
         lang = "id"
-        baseUrl = "https://roseveil.org"
+        baseUrl = "https://roseveil.my.id"
         versionId = 2
     }
 }

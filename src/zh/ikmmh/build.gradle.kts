@@ -6,9 +6,8 @@ plugins {
 
 keiyoushi {
     name = "Ikmmh"
-    versionCode = 2
+    versionCode = 4
     contentWarning = ContentWarning.NSFW
-    libVersion = "1.6"
 
     source {
         name = "爱看漫"

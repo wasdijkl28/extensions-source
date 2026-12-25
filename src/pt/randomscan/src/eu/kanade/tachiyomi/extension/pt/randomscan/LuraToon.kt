@@ -1,222 +1,265 @@
 package eu.kanade.tachiyomi.extension.pt.randomscan
 
+import android.util.Base64
+import androidx.preference.PreferenceScreen
+import androidx.preference.SwitchPreferenceCompat
+import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
+import keiyoushi.network.fetch
 import keiyoushi.network.get
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.string
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import okhttp3.CacheControl.Companion.FORCE_NETWORK
+import kotlinx.serialization.json.JsonElement
+import okhttp3.CacheControl
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody.Companion.asResponseBody
+import okio.Buffer
 import java.io.IOException
 
+// Geo-blocked: the site only serves Brazilian IPs
 @Source
-abstract class LuraToon : KeiSource() {
+abstract class LuraToon :
+    KeiSource(),
+    ConfigurableSource {
+
+    private val preferences by getPreferencesLazy()
+
     override fun OkHttpClient.Builder.configureClient() = apply {
-        addNetworkInterceptor(::pageHeadersInterceptor)
-        addInterceptor(ZipInterceptor()::zipImageInterceptor)
-        addInterceptor(::loggedVerifyInterceptor)
+        addInterceptor(::pageInterceptor)
+        addInterceptor(::errorInterceptor)
         rateLimit(3)
     }
 
-    // Popular
-    override suspend fun getPopularManga(page: Int) = coroutineScope {
-        val top10 = async { client.get("$baseUrl/api/main/", Fetch.XHR).parseAs<MainPage>().top10 }
-        val obras = async { client.get("$baseUrl/api/obras/", Fetch.XHR).parseAs<SearchResponse>().obras }
-        MangasPage(
-            (top10.await() + obras.await()).distinctBy {
-                it.slug
-            }.map { it.toSManga(baseUrl) },
-            false,
-        )
+    override suspend fun getPopularMangaList(page: Int) = getCatalogue {
+        addQueryParameter("order", "rank")
     }
 
-    // Latest
-    override suspend fun getLatestUpdates(page: Int) = client.get(
-        "$baseUrl/api/main/?part=${page - 1}",
-        Fetch.XHR,
-    ).parseAs<MainPage>().latest.map { it.toSManga(baseUrl) }.let {
-        MangasPage(it, page < 2)
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
+        val url = apiUrl.newBuilder()
+            .addPathSegments("main/")
+            .apply { if (page > 1) addQueryParameter("part", "${page - 1}") }
+            .build()
+        val mangas = client.get(url, Fetch.XHR).parseAs<MainPage>().latest
+        return MangasPage(mangas.toSMangaList(), page == 1)
     }
 
-    // Search
-    override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
-        val slug = url.pathSegments.getOrNull(0) ?: return null
-        return fetchMangaUpdate(
-            SManga.create().apply { this.url = slug },
-            emptyList(),
-            true,
-            false,
-        ).manga
-    }
+    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
+        if (query.isEmpty()) {
+            return getCatalogue { filters.filterIsInstance<QueryFilter>().forEach { it.addTo(this) } }
+        }
 
-    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList) = client.get(
-        "$baseUrl/api/autocomplete/".toHttpUrl().newBuilder()
+        val url = apiUrl.newBuilder()
+            .addPathSegment("autocomplete")
             .addPathSegment(query)
-            .build(),
-        Fetch.XHR,
-    ).parseAs<SearchResponse>().obras.map { it.toSManga(baseUrl) }.let {
-        MangasPage(it, false)
+            .addPathSegment("")
+            .build()
+        val mangas = client.get(url, Fetch.XHR).parseAs<SearchResponse>().obras
+        return MangasPage(mangas.toSMangaList(), false)
     }
 
-    // MangaUpdate
+    private suspend fun getCatalogue(params: HttpUrl.Builder.() -> Unit): MangasPage {
+        val url = apiUrl.newBuilder()
+            .addPathSegments("obras/")
+            .apply(params)
+            .build()
+        val mangas = client.get(url, Fetch.XHR).parseAs<SearchResponse>().obras
+        return MangasPage(mangas.toSMangaList(), false)
+    }
+
+    private fun List<MangaDto>.toSMangaList(): List<SManga> {
+        val hideAdult = preferences.getBoolean(HIDE_ADULT_PREF, true)
+        return filterNot { hideAdult && it.isAdult }.map { it.toSManga(baseUrl) }
+    }
+
     override val supportRelatedMangasBySearch = true
 
-    override fun getChapterUrl(chapter: SChapter): String {
-        val slug = chapter.memo["mangaSlug"]?.string
-        return "$baseUrl/$slug/${chapter.url}/"
+    override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
+        if (url.host != baseUrl.toHttpUrl().host) return null
+        val slug = url.pathSegments.first().takeIf { it.isNotEmpty() && it !in SITE_PATHS } ?: return null
+        return getMangaDetail(slug).toSManga(baseUrl, slug).apply { initialized = true }
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
         val slug = manga.url.trim('/')
-        val res = client.get(
-            "$baseUrl/api/obra/$slug/",
-            Fetch.XHR,
-            ensureSuccess = false,
+        val detail = getMangaDetail(slug)
+        return SMangaUpdate(
+            detail.toSManga(baseUrl, slug),
+            detail.caps.sortedByDescending { it.num }.map { it.toSChapter(slug) },
         )
-        if (res.code == 404) res.throwError(MIGRATE)
+    }
 
-        val comic = res.parseAs<MangaDetail>()
-
-        val updatedManga = SManga.create().apply {
-            with(comic) {
-                url = "/$slug/"
-                title = titulo
-                author = autor
-                artist = artista
-                genre = (
-                    listOf(tipo) + generos.map { it.name }
-                    ).joinToString()
-                this@apply.status = when (status) {
-                    "Em Lançamento" -> SManga.ONGOING
-                    "Finalizado" -> SManga.COMPLETED
-                    else -> SManga.UNKNOWN
-                }
-                thumbnail_url = "$baseUrl$capa"
-                description = sinopse
-            }
+    private suspend fun getMangaDetail(slug: String): MangaDetail {
+        val url = apiUrl.newBuilder()
+            .addPathSegment("obra")
+            .addPathSegment(slug)
+            .addPathSegment("")
+            .build()
+        val response = client.get(url, Fetch.XHR, ensureSuccess = false)
+        if (response.code == 404) {
+            response.close()
+            error(MIGRATE)
         }
-
-        val updatedChapters = comic.caps.sortedByDescending {
-            it.num
-        }.map { it.toSChapter(slug) }
-
-        return SMangaUpdate(updatedManga, updatedChapters)
+        return response.parseAs()
     }
 
-    // PageList
-    private var userId: Long? = null
-
-    private suspend fun getUserId() = userId ?: run {
-        client.get("$baseUrl/api/user-info/", Fetch.XHR).parseAs<User>()
-            .takeIf {
-                it.authorized
-            }?.userid.also { userId = it } ?: error(LOGIN)
-    }
+    override fun getChapterUrl(chapter: SChapter): String = chapterPageUrl(chapter.mangaSlug, chapter.url)
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val mangaSlug = chapter.memo["mangaSlug"]?.string ?: error(REFRESH)
-        val capSlug = chapter.url
-        val userId = getUserId()
-        val res = client.get(
-            baseUrl + "/api/$OBRA_PATH/$mangaSlug/$capSlug/",
-            Fetch.XHR,
-            cacheControl = FORCE_NETWORK,
+        val mangaSlug = chapter.mangaSlug
+        val response = client.get(
+            chapterInfoUrl(mangaSlug, chapter.url),
+            Fetch.XHR.from(getChapterUrl(chapter)),
+            cacheControl = CacheControl.FORCE_NETWORK,
         )
+        val token = response.header("token")!!.readerToken()
+        val info = response.decryptChapterInfo(chapter.url + mangaSlug + token.userId).parseAs<ChapterInfo>()
 
-        val chapterInfo = res.decrypt(
-            capSlug + mangaSlug + userId,
-            8,
-        ).parseAs<CapituloPagina>()
-
-        val mangaId = chapterInfo.obra.id
-
-        val key = "$mangaId$capSlug$userId"
-        return (0 until chapterInfo.files).map { i ->
-            val token = if (i == 0) res.header("token").orEmpty() else ""
-            Page(
-                i,
-                "$baseUrl/download/$mangaId/$capSlug/$i/?api=2" +
-                    "#$token|$key",
-            )
+        return List(info.files) { index ->
+            val imageUrl = baseUrl.toHttpUrl().newBuilder()
+                .addPathSegment("download")
+                .addPathSegment(info.obra.id.toString())
+                .addPathSegment(token.chapter)
+                .addPathSegment(index.toString())
+                .addPathSegment("")
+                .addQueryParameter("api", "2")
+                .fragment("${token.userId}/$mangaSlug/${chapter.url}")
+                .build()
+            Page(index, imageUrl = imageUrl.toString())
         }
     }
 
-    // Stateful cookies
-    private val imageMutex = Mutex()
-    override suspend fun getImageUrl(page: Page) = imageMutex.withLock {
-        page.imageUrl ?: page.url
+    override fun getImageRequest(page: Page): Request {
+        val reader = page.imageUrl!!.toHttpUrl().readerPage()
+        return super.getImageRequest(page).newBuilder()
+            .fetch(Fetch.XHR.from(chapterPageUrl(reader.mangaSlug, reader.chapterSlug)))
+            .build()
     }
 
-    // Interceptors
-    private fun pageHeadersInterceptor(chain: Interceptor.Chain): Response {
+    override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        SwitchPreferenceCompat(screen.context).apply {
+            key = HIDE_ADULT_PREF
+            title = "Ocultar obras adultas"
+            setDefaultValue(true)
+        }.let(screen::addPreference)
+    }
+
+    override fun getFilterList(data: JsonElement?) = FilterList(
+        SortFilter(),
+        StatusFilter(),
+        GenreFilter(),
+    )
+
+    private val SChapter.mangaSlug get() = memo["mangaSlug"]?.string ?: error(REFRESH)
+
+    private val apiUrl get() = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").build()
+
+    private fun chapterPageUrl(mangaSlug: String, chapterSlug: String) = baseUrl.toHttpUrl().newBuilder()
+        .addPathSegment(mangaSlug)
+        .addPathSegment(chapterSlug)
+        .addPathSegment("")
+        .build()
+        .toString()
+
+    private fun chapterInfoUrl(mangaSlug: String, chapterSlug: String) = apiUrl.newBuilder()
+        .addPathSegment("484d2a13")
+        .addPathSegment(mangaSlug)
+        .addPathSegment(chapterSlug)
+        .addPathSegment("")
+        .build()
+
+    private fun String.readerToken(): ReaderToken = Base64.decode(split('.')[1], Base64.URL_SAFE).decodeToString().parseAs()
+
+    private class ReaderPage(val userId: String, val mangaSlug: String, val chapterSlug: String, val obraId: String, val index: Int)
+
+    private fun HttpUrl.readerPage(): ReaderPage {
+        val parts = fragment?.split('/', limit = 3)?.takeIf { it.size == 3 } ?: throw IOException(CLEAR_CACHE)
+        return ReaderPage(parts[0], parts[1], parts[2], pathSegments[1], pathSegments[3].toInt())
+    }
+
+    // Pages download one at a time, as on the site. Page 0 takes a token from a fresh chapter info call and answers
+    // with the cookie the other pages need: 403 without one, 404 when it lacks the chapter.
+    private val pageLock = Any()
+
+    private fun pageInterceptor(chain: Interceptor.Chain): Response {
         val request = chain.request()
-        val url = request.url
+        if (request.url.pathSegments.first() != "download") return chain.proceed(request)
 
-        if ("cap-download" in url.pathSegments) throw IOException(REFRESH)
-
-        if ("download" in url.pathSegments) {
-            val token = url.fragment!!.substringBefore("|")
-
-            if (!token.isNullOrEmpty()) {
-                val cookie = request.header("Cookie")
-                    ?.split("; ")
-                    ?.filterNot { it.startsWith("csac=") }
-                    ?.joinToString("; ")
-                return chain.proceed(
-                    request.newBuilder()
-                        .header("Token", token)
-                        .header("Cookie", cookie.orEmpty())
-                        .build(),
-                )
+        val page = request.url.readerPage()
+        val response = synchronized(pageLock) {
+            val download = if (page.index == 0) {
+                chain.proceedWithToken(request, page)
+            } else {
+                val attempt = chain.proceed(request)
+                if (attempt.code == 403 || attempt.code == 404) {
+                    attempt.close()
+                    val firstPage = request.newBuilder().url(request.url.newBuilder().setPathSegment(3, "0").build()).build()
+                    chain.proceedWithToken(firstPage, page).close()
+                    chain.proceed(request)
+                } else {
+                    attempt
+                }
             }
+            if (!download.isSuccessful) return download
+            val body = download.body.use { Buffer().apply { writeAll(it.source()) } }
+            download.newBuilder().body(body.asResponseBody(download.body.contentType())).build()
         }
-        return chain.proceed(request)
+        return response.decodePage(page.obraId + page.chapterSlug + page.userId)
     }
 
-    private fun loggedVerifyInterceptor(chain: Interceptor.Chain): Response {
-        with(chain.proceed(chain.request())) {
-            val segments = request.url.pathSegments
-            if (segments.contains("login") || segments.isEmpty()) {
-                throwError(LOGIN)
-            }
-            if (code == 429) throwError(RATELIMITED)
-            if (code == 402) throwError(VIP)
-            return this
-        }
+    private fun Interceptor.Chain.proceedWithToken(request: Request, page: ReaderPage): Response {
+        val infoRequest = request.newBuilder()
+            .url(chapterInfoUrl(page.mangaSlug, page.chapterSlug))
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .build()
+        val token = proceed(infoRequest).use { it.header("token") } ?: throw IOException(REFRESH)
+        return proceed(
+            request.newBuilder()
+                .header("Token", token)
+                .cacheControl(CacheControl.FORCE_NETWORK)
+                .build(),
+        )
     }
 
-    private fun Response.throwError(message: String): Nothing = use {
+    private fun errorInterceptor(chain: Interceptor.Chain): Response {
+        val response = chain.proceed(chain.request())
+        val message = when {
+            "login" in response.request.url.pathSegments -> LOGIN
+            response.code == 402 -> VIP
+            response.code == 429 -> RATE_LIMITED
+            else -> return response
+        }
+        response.close()
         throw IOException(message)
     }
 
     companion object {
-        const val LOGIN = "Faça o login na WebView para acessar o contéudo"
-        const val MIGRATE = "Capítulos não encontrados. Tente migrar o mangá"
-        const val RATELIMITED =
-            "A LuraToon bloqueou seu acesso. Aguarde 1 minuto e tente novamente."
-        const val VIP = "Assine o VIP para acessar"
-        const val REFRESH = "Atualizar mangá"
-        const val OBRA_PATH = "484d2a13"
+        private const val LOGIN = "Faça o login na WebView para acessar o conteúdo"
+        private const val MIGRATE = "Obra não encontrada. Tente migrar a obra"
+        private const val RATE_LIMITED = "A Lura Toon bloqueou seu acesso. Aguarde 1 minuto e tente novamente."
+        private const val VIP = "Assine o VIP para acessar"
+        private const val REFRESH = "Atualize a lista de capítulos"
+        private const val CLEAR_CACHE = "Limpe o cache de capítulos nas configurações avançadas"
+        private const val HIDE_ADULT_PREF = "hide_adult"
+        private val SITE_PATHS = setOf("todas-as-obras", "salvos", "config", "accounts", "login", "vip", "api", "media", "static", "download")
     }
 }

@@ -6,12 +6,19 @@ plugins {
 
 keiyoushi {
     name = "Holy Scans"
+    theme = "holytema"
     versionCode = 1
     contentWarning = ContentWarning.NSFW
-    libVersion = "1.6"
 
     source {
         lang = "tr"
         baseUrl = "https://holyscans.com.tr"
+    }
+
+    deeplink {
+        host("holyscans.com.tr")
+        host("www.holyscans.com.tr")
+        path("/manga/.*")
+        path("/genre/..*")
     }
 }

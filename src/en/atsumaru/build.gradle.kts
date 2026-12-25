@@ -6,9 +6,8 @@ plugins {
 
 keiyoushi {
     name = "Atsumaru"
-    versionCode = 26
+    versionCode = 30
     contentWarning = ContentWarning.MIXED
-    libVersion = "1.6"
 
     source {
         lang = "en"
@@ -18,5 +17,6 @@ keiyoushi {
 
     deeplink {
         path("/manga/..*")
+        path("/read/..*")
     }
 }

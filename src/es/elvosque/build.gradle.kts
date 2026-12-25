@@ -1,0 +1,23 @@
+import io.github.keiyoushi.gradle.api.ContentWarning
+
+plugins {
+    alias(kei.plugins.extension)
+}
+
+keiyoushi {
+    name = "El Vosque"
+    versionCode = 2
+    contentWarning = ContentWarning.SAFE
+
+    source {
+        lang = "es"
+        baseUrl = "https://elvosque.es"
+    }
+
+    deeplink {
+        host("elvosque.es")
+        host("www.elvosque.es")
+        path("/archive/..*")
+        path("/comic/..*")
+    }
+}

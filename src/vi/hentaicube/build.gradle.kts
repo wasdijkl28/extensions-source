@@ -6,9 +6,8 @@ plugins {
 
 keiyoushi {
     name = "CBHentai"
-    versionCode = 42
+    versionCode = 43
     contentWarning = ContentWarning.NSFW
-    libVersion = "1.6"
     theme = "madara"
 
     source {

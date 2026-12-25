@@ -4,21 +4,23 @@ import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
-import eu.kanade.tachiyomi.source.model.UpdateStrategy
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.MirrorPreferences
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.source.model.UpdateStrategy
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.attrOrNull
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferences
+import keiyoushi.utils.parseAs
 import keiyoushi.utils.tryParseDate
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -43,17 +45,26 @@ abstract class WNACG :
     ConfigurableSource {
     private val preferences = getPreferences { preferenceMigration() }
 
-    override suspend fun fetchBaseUrls(client: OkHttpClient): List<String> = client.get(DOMAIN_LIST_URL, Fetch.DOCUMENT).body.string().split(',')
+    // The site's release page leaves out some mirrors
+    override suspend fun fetchBaseUrls(client: OkHttpClient): List<String> = client.get(RELEASE_PAGE_URL, Fetch.DOCUMENT).asJsoup()
+        .selectFirst("script:containsData(window.__INITIAL_CONFIG__=)")!!.data()
+        .substringAfter("__INITIAL_CONFIG__=").substringBeforeLast(";")
+        .parseAs<ReleasePageConfig>().sites.map { it.url } + UNLISTED_MIRRORS
+
+    // Hosts without "www.", which links can leave out
+    private val mirrorHosts: List<String>
+        get() = (fetchableBaseUrl as MirrorPreferences).mirrors.map { it.second.toHttpUrl().host.removePrefix("www.") }
 
     override fun OkHttpClient.Builder.configureClient() = apply {
         addInterceptor(::loginHintInterceptor)
         // Cloudflare answers 429 past 60 page requests a minute
-        rateLimit(50, 1.minutes) { mirrorHostRegex.containsMatchIn(it.host) }
+        rateLimit(50, 1.minutes) { it.host.removePrefix("www.") in mirrorHosts }
     }
 
     // Mobile user agents get a mobile layout
-    override fun Headers.Builder.configureHeaders() = apply {
-        set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/121.0")
+    override fun Headers.Builder.configureHeaders(): Headers.Builder {
+        val chromeVersion = chromeVersionRegex.find(get("User-Agent").orEmpty())?.groupValues?.get(1) ?: "156"
+        return set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVersion.0.0.0 Safari/537.36")
     }
 
     // Guests get 404 on some galleries and on login-only categories
@@ -70,7 +81,7 @@ abstract class WNACG :
 
     private val popularPagingState = FilterPagingState()
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
         val blacklist = preferences.titleBlacklist
         if (blacklist.isEmpty()) {
             popularPagingState.reset()
@@ -92,7 +103,7 @@ abstract class WNACG :
 
     private val latestPagingState = FilterPagingState()
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage {
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
         val blacklist = preferences.titleBlacklist
         if (blacklist.isEmpty()) {
             latestPagingState.reset()
@@ -157,8 +168,8 @@ abstract class WNACG :
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
-        // Links point at the live mirror, which can be newer than the selected baseUrl
-        if (url.host != baseUrl.toHttpUrl().host && !mirrorHostRegex.containsMatchIn(url.host)) return null
+        // Links can come from any of the site's mirrors
+        if (url.host.removePrefix("www.") !in mirrorHosts) return null
         val (aid, sid) = mangaUrlRegex.matchEntire(url.encodedPath)?.destructured ?: return null
         val path = "/photos-index-aid-${sid.ifEmpty { aid }}.html"
 
@@ -168,7 +179,7 @@ abstract class WNACG :
         }
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
@@ -187,17 +198,17 @@ abstract class WNACG :
         author = artist
         val category = document.selectFirst("div.uwconn label:contains(分類：)")?.text()
             ?.removePrefix("分類：")?.split('／').orEmpty()
-        genre = (category + document.select("div.addtags a.tagshow").eachText()).distinct().joinToString().ifEmpty { null }
-        thumbnail_url = document.selectFirst("div.uwthumb img")?.attrOrNull("src")?.toImageUrl()
+        genres = (category + document.select("div.addtags a.tagshow").eachText()).distinct()
+        thumbnailUrl = document.selectFirst("div.uwthumb img")?.attrOrNull("src")?.toImageUrl()
         description = document.selectFirst("div.uwconn p:contains(簡介：)")?.wholeText()
             ?.removePrefix("簡介：")?.trim()?.ifEmpty { null }
         // Collections (合集) carry a chapter count; single galleries don't change
         if (document.selectFirst("div.uwconn label:contains(章節：)") == null) {
-            status = SManga.COMPLETED
-            update_strategy = UpdateStrategy.ONLY_FETCH_ONCE
+            status = SManga.Status.COMPLETED
+            updateStrategy = UpdateStrategy.ONLY_FETCH_ONCE
         } else {
             val statusText = document.selectFirst("div.uwconn label:contains(狀態)")?.text().orEmpty()
-            status = if ("連載中" in statusText) SManga.ONGOING else SManga.COMPLETED
+            status = if ("連載中" in statusText) SManga.Status.ONGOING else SManga.Status.COMPLETED
         }
     }
 
@@ -220,7 +231,7 @@ abstract class WNACG :
                 SChapter.create().apply {
                     url = manga.url
                     name = "Ch. 1"
-                    date_upload = chapterDateFormat.tryParseDate(
+                    dateUpload = chapterDateFormat.tryParseDate(
                         document.selectFirst("li.gallary_item .info_col")?.text()?.let { chapterDateRegex.find(it)?.value },
                         chapterZone,
                     )
@@ -231,7 +242,7 @@ abstract class WNACG :
             SChapter.create().apply {
                 url = "/photos-index-aid-${element.attr("data-chid")}.html"
                 name = element.text()
-                date_upload = chapterDateFormat.tryParseDate(
+                dateUpload = chapterDateFormat.tryParseDate(
                     chapterDateRegex.find(element.attr("title"))?.value,
                     chapterZone,
                 )
@@ -241,13 +252,13 @@ abstract class WNACG :
 
     override val supportsRelatedMangas get() = true
 
-    override suspend fun fetchRelatedMangaList(manga: SManga): List<SManga> = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
+    override suspend fun getRelatedMangaList(manga: SManga): List<SManga> = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
         .select("a.ar_item")
         .mapNotNull { element ->
             SManga.create().apply {
                 url = element.attrOrNull("href") ?: return@mapNotNull null
                 title = element.attrOrNull("title") ?: return@mapNotNull null
-                thumbnail_url = element.selectFirst("img")?.attrOrNull("src")?.toImageUrl()
+                thumbnailUrl = element.selectFirst("img")?.attrOrNull("src")?.toImageUrl()
             }
         }
 
@@ -335,7 +346,7 @@ abstract class WNACG :
         val link = element.selectFirst(".title > a")!!
         url = link.attr("href")
         title = link.text()
-        thumbnail_url = element.selectFirst("img")?.attrOrNull("src")?.toImageUrl()
+        thumbnailUrl = element.selectFirst("img")?.attrOrNull("src")?.toImageUrl()
     }
 
     // Protocol-relative image urls, some with extra leading slashes
@@ -343,7 +354,8 @@ abstract class WNACG :
 
     companion object {
         private const val LOGIN_HINT = "内容不存在或需要登录，请在 WebView 中登录后重试"
-        private const val DOMAIN_LIST_URL = "https://stevenyomi.github.io/source-domains/wnacg.txt"
+        private const val RELEASE_PAGE_URL = "https://wnacglink.com/"
+        private val UNLISTED_MIRRORS = listOf("https://www.wn01.cfd", "https://www.wnacg.com")
         private const val CHAPTER_SELECTOR = "div.sr_compact a.tagshow[data-chid]"
         private val pageImageRegex = Regex(
             """//[^\s"'\\]+\.(?:jpeg|jpg|png|webp|gif)(?:\?[^\s"'\\]*)?""",
@@ -352,7 +364,7 @@ abstract class WNACG :
 
         // Gallery page, reader and chapter links; a chapter's sid is its collection
         private val mangaUrlRegex = Regex("""/photos-(?:index|slide|list|gallery)(?:-page-\d+)?-aid-(\d+)(?:-sid-(\d+))?(?:-page-\d+)?\.html""")
-        private val mirrorHostRegex = Regex("""^(?:www\.)?wn(?:acg\w*|\d+)\.""")
+        private val chromeVersionRegex = Regex("""Chrome/(\d+)""")
         private val mangaAidRegex = Regex("""photos-index-aid-(\d+)""")
         private val chapterListPageRegex = Regex("""photos-index-aid-\d+-page-(\d+)\.html""")
         private val chapterDateRegex = Regex("""\d{4}-\d{2}-\d{2}""")

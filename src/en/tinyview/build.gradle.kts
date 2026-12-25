@@ -1,0 +1,22 @@
+import io.github.keiyoushi.gradle.api.ContentWarning
+
+plugins {
+    alias(kei.plugins.extension)
+}
+
+keiyoushi {
+    name = "Tinyview"
+    versionCode = 2
+    contentWarning = ContentWarning.MIXED
+
+    source {
+        lang = "en"
+        baseUrl = "https://tinyview.com"
+    }
+
+    deeplink {
+        host("tinyview.com")
+        host("www.tinyview.com")
+        path("/..*")
+    }
+}

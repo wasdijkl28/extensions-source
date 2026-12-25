@@ -6,9 +6,8 @@ plugins {
 
 keiyoushi {
     name = "NamiComi"
-    versionCode = 2
+    versionCode = 3
     contentWarning = ContentWarning.SAFE
-    libVersion = "1.6"
 
     listOf(
         "en", "ar", "bg", "ca", "zh-Hans", "zh-Hant", "cs", "da",

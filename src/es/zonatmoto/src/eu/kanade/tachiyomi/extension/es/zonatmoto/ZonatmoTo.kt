@@ -1,15 +1,15 @@
 package eu.kanade.tachiyomi.extension.es.zonatmoto
 
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.tryParseDateTime
 import kotlinx.coroutines.async
@@ -26,13 +26,12 @@ abstract class ZonatmoTo : KeiSource() {
 
     private val baseHost get() = baseUrl.toHttpUrl().host
 
-    private val cdnUrl get() = "https://cdn.$baseHost"
     private val apiUrl get() = "https://$baseHost/wp-api/api".toHttpUrl()
     private val uploadsUrl get() = "https://$baseHost/wp-content/uploads".toHttpUrl()
 
     // ========================= Popular =========================
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
         val url = apiUrl.newBuilder()
             .addPathSegments("tops/views/month")
             .addQueryParameter("postType", "any")
@@ -46,20 +45,20 @@ abstract class ZonatmoTo : KeiSource() {
 
     // ========================= Latest =========================
 
-    override suspend fun getLatestUpdates(page: Int) = getSearchMangaList(page, "", FilterList())
+    override suspend fun getLatestMangaList(page: Int) = getSearchMangaList(page, "", FilterList())
 
     // ========================= Search =========================
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
-        if (url.host != baseHost) return null
-        val mangaSlug = url.pathSegments.getOrNull(1) ?: return null
+        if (url.host.removePrefix("www.") !in MIRROR_HOSTS || url.pathSegments[0] != "manga") return null
+        val mangaSlug = url.pathSegments.getOrNull(1)?.ifEmpty { null } ?: return null
 
-        return fetchMangaUpdate(
+        return getMangaUpdate(
             SManga.create().apply { this.url = mangaSlug },
             emptyList(),
-            true,
-            false,
-        ).manga
+            fetchDetails = true,
+            fetchChapters = false,
+        ).manga()
     }
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList) = apiUrl.newBuilder().apply {
@@ -105,41 +104,40 @@ abstract class ZonatmoTo : KeiSource() {
 
     override val supportRelatedMangasBySearch = true
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ) = coroutineScope {
+    ): SMangaUpdate {
         val mangaUrl = "$apiUrl/single/manga/${manga.url}"
 
-        val updatedManga = async {
-            if (fetchDetails) {
-                client.get(mangaUrl, Fetch.XHR).parseAs<SingleMangaResponseDto>()
-                    .data
-                    ?.toSManga()
-                    ?: throw Exception("Unable to parse manga details")
-            } else {
-                manga
-            }
-        }
+        return SMangaUpdate(
+            manga = {
+                if (fetchDetails) {
+                    client.get(mangaUrl, Fetch.XHR).parseAs<SingleMangaResponseDto>()
+                        .data
+                        ?.toSManga()
+                        ?: throw Exception("Unable to parse manga details")
+                } else {
+                    manga
+                }
+            },
+            chapters = {
+                if (fetchChapters) {
+                    val chaptersUrl = mangaUrl.toHttpUrl().newBuilder()
+                        .addPathSegment("chapters")
+                        .addQueryParameter("page", "1")
+                        .addQueryParameter("postsPerPage", CHAPTERS_PER_PAGE.toString())
+                        .addQueryParameter("order", "asc")
+                        .build()
 
-        val updatedChapters = async {
-            if (fetchChapters) {
-                val chaptersUrl = mangaUrl.toHttpUrl().newBuilder()
-                    .addPathSegment("chapters")
-                    .addQueryParameter("page", "1")
-                    .addQueryParameter("postsPerPage", CHAPTERS_PER_PAGE.toString())
-                    .addQueryParameter("order", "asc")
-                    .build()
-
-                getChapters(chaptersUrl, manga.url)
-            } else {
-                chapters
-            }
-        }
-
-        SMangaUpdate(updatedManga.await(), updatedChapters.await())
+                    getChapters(chaptersUrl, manga.url)
+                } else {
+                    chapters
+                }
+            },
+        )
     }
 
     override fun getChapterUrl(chapter: SChapter): String {
@@ -204,7 +202,7 @@ abstract class ZonatmoTo : KeiSource() {
 
     // ========================= Utilities =========================
 
-    private fun cdnImageUrl(jit: String, imageName: String): String = cdnUrl.toHttpUrl().newBuilder()
+    private fun cdnImageUrl(jit: String, imageName: String): String = CDN_URL.newBuilder()
         .addPathSegment("manga")
         .addPathSegments(jit)
         .addPathSegment(imageName)
@@ -218,12 +216,10 @@ abstract class ZonatmoTo : KeiSource() {
         return SManga.create().apply {
             url = mangaSlug
             title = mangaTitle
-            thumbnail_url = cover.toThumbnailUrl()
+            thumbnailUrl = cover.toThumbnailUrl()
             description = overview?.trim().orEmpty().ifEmpty { null }
-            genre = this@toSManga.genres
-                ?.mapNotNull { id -> GENRES.firstOrNull { it.second == id.toString() }?.first }
-                ?.joinToString()
-                ?.ifEmpty { null }
+            genres = this@toSManga.genres
+                ?.mapNotNull { id -> GENRES.firstOrNull { it.second == id.toString() }?.first }.orEmpty()
             author = this@toSManga.author
                 .orEmpty()
                 .map { it.name.trim() }
@@ -235,21 +231,21 @@ abstract class ZonatmoTo : KeiSource() {
         }
     }
 
-    private fun parseStatus(status: List<Int>?): Int = when {
-        status == null -> SManga.UNKNOWN
-        status.contains(12) -> SManga.ONGOING
-        status.contains(19) -> SManga.COMPLETED
-        status.contains(174) -> SManga.ON_HIATUS
-        status.contains(198) -> SManga.CANCELLED
-        else -> SManga.UNKNOWN
+    private fun parseStatus(status: List<Int>?): SManga.Status = when {
+        status == null -> SManga.Status.UNKNOWN
+        status.contains(12) -> SManga.Status.ONGOING
+        status.contains(19) -> SManga.Status.COMPLETED
+        status.contains(174) -> SManga.Status.ON_HIATUS
+        status.contains(198) -> SManga.Status.CANCELLED
+        else -> SManga.Status.UNKNOWN
     }
 
     private fun ChapterItemDto.toSChapter(mangaSlug: String): SChapter = SChapter.create().apply {
         url = "$mangaSlug/$slug#$id"
         val cleanTitle = title.trim()
-        name = "#$chapterNumber" + if (cleanTitle.isNotBlank()) " - $cleanTitle" else ""
-        chapter_number = chapterNumber.toFloatOrNull() ?: -1f
-        date_upload = dateFormat.tryParseDateTime(releaseDate)
+        name = "#${this@toSChapter.chapterNumber}" + if (cleanTitle.isNotBlank()) " - $cleanTitle" else ""
+        chapterNumber = this@toSChapter.chapterNumber.toFloatOrNull() ?: -1f
+        dateUpload = dateFormat.tryParseDateTime(releaseDate)
     }
 
     private fun String?.toThumbnailUrl(): String? {
@@ -266,5 +262,9 @@ abstract class ZonatmoTo : KeiSource() {
     companion object {
         private const val CHAPTERS_PER_PAGE = 50
         private val dateFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+        private val MIRROR_HOSTS = setOf("zonatmo.to", "otakuteca.net")
+
+        // otakuteca.net loads its pages from zonatmo.to's CDN too
+        private val CDN_URL = "https://cdn.zonatmo.to".toHttpUrl()
     }
 }

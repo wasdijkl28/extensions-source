@@ -42,43 +42,59 @@ private fun String.escapeMarkdownBackticks() = replace(MARKDOWN_BACKTICK) { "\\$
 
 /**
  * Builds a Markdown description from sections, in the order they're added. Sections are separated by a blank line,
- * except a run of [rating], [info] and [field], which share one line. Null, blank and empty input adds nothing.
+ * except a run of [Builder.info] and [Builder.field], which share one line. A [Builder.rating] starts its own line,
+ * and the [Builder.info] and [Builder.field] right after it share the next one. A [Builder.separator] that would come
+ * first, last or next to another is dropped. Null, blank and empty input adds nothing.
  *
  * ```
  * description = MarkdownDescription.Builder()
- *     .rating(score, votes = votes)
  *     .info(year, type)
+ *     .separator()
  *     .description(document.selectFirst(".synopsis")) // or plain text
- *     .field("Publisher", publisher)
- *     .altTitles(altTitles)
- *     .links(listOf("AniList" to anilistUrl, "MyAnimeList" to malUrl))
  *     .build()
  * ```
+ *
+ * A rating, view counts, alternative titles, links to other sites and labelled facts go on their `SManga` members
+ * (`rating`, `stats`, `altTitles`, `externalLinks`, `extraInfo`), which `KeiSource` writes into the description for
+ * apps without tachiyomix 1.7. [Builder.rating], [Builder.field], [Builder.altTitles] and [Builder.links] are for
+ * what has no member.
+ *
+ * Site text is escaped, except in [Builder.markdown]; spaces, parentheses and backticks in link URLs are percent-encoded.
+ * [Builder.build] returns null when nothing was added.
  */
 object MarkdownDescription {
     class Builder {
         private val sections = mutableListOf<String>()
         private var lastIsInline = false
+        private var lastIsRating = false
 
         private fun add(section: String?) = apply {
             if (section.isNullOrBlank()) return@apply
             sections += section
             lastIsInline = false
+            lastIsRating = false
         }
 
         private fun addInline(text: String?) = apply {
             if (text.isNullOrBlank()) return@apply
-            if (lastIsInline) sections[sections.lastIndex] += " · $text" else sections += text
+            when {
+                lastIsRating -> sections[sections.lastIndex] += "\n$text"
+                lastIsInline -> sections[sections.lastIndex] += " · $text"
+                else -> sections += text
+            }
             lastIsInline = true
+            lastIsRating = false
         }
 
-        /** Adds [rating], out of [max], as stars followed by the number and the [votes] count. */
-        fun rating(rating: Number?, max: Int = 10, votes: Number? = null) = addInline(
-            rating?.toDouble()?.takeIf { it.isFinite() }?.let { value ->
+        /** Adds [rating], out of [max], as stars followed by the number and the [votes] count, on its own line. */
+        fun rating(rating: Number?, max: Int = 10, votes: Number? = null) = apply {
+            val text = rating?.toDouble()?.takeIf { it.isFinite() }?.let { value ->
                 val number = BigDecimal(value.toString()).setScale(2, RoundingMode.HALF_UP).stripTrailingZeros().toPlainString()
                 "${ratingStars(value, max)} $number" + (votes?.let { count -> " ($count)" } ?: "")
-            },
-        )
+            } ?: return@apply
+            add(text)
+            lastIsRating = true
+        }
 
         /** Adds [facts], separated by dots. */
         fun info(vararg facts: String?) = addInline(facts.filterNot { it.isNullOrBlank() }.joinToString(" · ") { it!!.trim().escapeMarkdown() })
@@ -98,7 +114,7 @@ object MarkdownDescription {
         )
 
         /** Adds [values], separated by commas, after a bold [label]. */
-        fun field(label: String, values: Collection<String>) = field(label, values.filterNot { it.isBlank() }.joinToString { it.trim() })
+        fun field(label: String, values: Collection<String>) = field(label, values.joinValues())
 
         /** Adds [titles] as a list, without blanks and repeats. */
         fun altTitles(titles: Collection<String>, label: String = "Alternative Names") = add(
@@ -113,9 +129,21 @@ object MarkdownDescription {
             ),
         )
 
+        /** Adds a horizontal rule (`---`). */
+        fun separator() = add(SEPARATOR)
+
         /** Returns the description, or null when nothing was added. */
-        fun build(): String? = sections.joinToString("\n\n").ifEmpty { null }
+        fun build(): String? {
+            val kept = sections.fold(mutableListOf<String>()) { kept, section ->
+                if (section != SEPARATOR || (kept.isNotEmpty() && kept.last() != SEPARATOR)) kept += section
+                kept
+            }
+            if (kept.lastOrNull() == SEPARATOR) kept.removeAt(kept.lastIndex)
+            return kept.joinToString("\n\n").ifEmpty { null }
+        }
     }
+
+    private const val SEPARATOR = "---"
 }
 
 private fun markdownList(label: String, items: List<String>): String? {
@@ -123,6 +151,9 @@ private fun markdownList(label: String, items: List<String>): String? {
     if (lines.isEmpty()) return null
     return lines.joinToString("\n", prefix = "**${label.escapeMarkdown()}:**\n") { "- $it" }
 }
+
+// Several values of one field, as the builder and SManga.ExtraInfo show them
+internal fun Collection<String>.joinValues(): String = filterNot { it.isBlank() }.joinToString { it.trim() }
 
 /** Formats [rating], out of [max], as five stars with half stars. */
 fun ratingStars(rating: Double, max: Int = 10): String {

@@ -1,19 +1,19 @@
 package eu.kanade.tachiyomi.extension.en.infinityscans
 
-import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.utils.asJsoup
 import keiyoushi.utils.extractNextJs
 import keiyoushi.utils.extractNextJsRsc
 import keiyoushi.utils.getPreferencesLazy
@@ -27,7 +27,8 @@ import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
-import okhttp3.Request
+import okhttp3.RequestBody
+import okhttp3.Response
 import org.jsoup.nodes.Element
 
 @Source
@@ -39,6 +40,10 @@ abstract class InfinityScans : KeiSource() {
     private var slugHash: String
         get() = preferences.getString(PREF_SLUG_HASH, DEFAULT_SLUG_HASH) ?: DEFAULT_SLUG_HASH
         set(value) = preferences.edit().putString(PREF_SLUG_HASH, value).apply()
+
+    private var actionId: String
+        get() = preferences.getString(PREF_ACTION_ID, DEFAULT_ACTION_ID) ?: DEFAULT_ACTION_ID
+        set(value) = preferences.edit().putString(PREF_ACTION_ID, value).apply()
 
     override fun OkHttpClient.Builder.configureClient() = apply {
         addInterceptor(WebviewInterceptor(baseUrl))
@@ -58,9 +63,9 @@ abstract class InfinityScans : KeiSource() {
 
     // ============================== Popular + Latest ==============================
 
-    override suspend fun getPopularManga(page: Int): MangasPage = getMangaList(page, SortType.Popularity.value)
+    override suspend fun getPopularMangaList(page: Int): MangasPage = getMangaList(page, SortType.Popularity.value)
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = getMangaList(page, SortType.Latest.value)
+    override suspend fun getLatestMangaList(page: Int): MangasPage = getMangaList(page, SortType.Latest.value)
 
     private suspend fun getMangaList(page: Int, sort: String): MangasPage {
         val response = client.get("$baseUrl/api/comics?page=$page&sort=$sort", apiHeaders, Fetch.XHR)
@@ -120,16 +125,15 @@ abstract class InfinityScans : KeiSource() {
 
     override fun getMangaUrl(manga: SManga): String = "$baseUrl/comic/${manga.url}-$slugHash"
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
-        val mangaDeferred = async { if (fetchDetails) getMangaDetails(manga) else manga }
-        val chaptersDeferred = async { if (fetchChapters) getChapterList(manga) else chapters }
-        SMangaUpdate(mangaDeferred.await(), chaptersDeferred.await())
-    }
+    ): SMangaUpdate = SMangaUpdate(
+        manga = { if (fetchDetails) getMangaDetails(manga) else manga },
+        chapters = { if (fetchChapters) getChapterList(manga) else chapters },
+    )
 
     private suspend fun getMangaDetails(manga: SManga): SManga {
         val url = "$baseUrl/comic/${manga.url}-$slugHash"
@@ -162,9 +166,9 @@ abstract class InfinityScans : KeiSource() {
                 }
             }
             author = dto.authors.joinToString { it.name }
-            genre = dto.genres.joinToString { it.name }
+            genres = dto.genres.map { it.name }
             status = dto.status.parseStatus()
-            thumbnail_url = "https://$cdnHost/${dto.cover}"
+            thumbnailUrl = "https://$cdnHost/${dto.cover}"
         }
     }
 
@@ -193,26 +197,48 @@ abstract class InfinityScans : KeiSource() {
         val chapterId = chapter.url.substringAfterLast('/')
         val mangaId = chapter.url.split("/")[1]
 
-        val pageHeaders = headersBuilder()
-            .set("next-action", "603b9ae64dc53c5457f77cf6a4ea08b361e2e36b2f")
-            .build()
-
         val body = listOf(mangaId, chapterId).toJsonRequestBody()
         // Dummy slug for server to trigger empty set-cookie if expired, baseUrl alone doesn't.
         val pagesUrl = "$baseUrl/comic/$mangaId/dummy-slug/chapter/$chapterId"
+        val response = getPages(pagesUrl, body)
 
-        val response = client.post(pagesUrl, pageHeaders, Fetch.DOCUMENT, body)
         val pages = response.extractNextJs<List<PageEntryDto>>()
         return pages?.mapIndexed { index, p ->
             Page(index, imageUrl = "https://$pageCdnHost/${p.path}")
         } ?: emptyList()
     }
 
-    override fun getImageRequest(page: Page): Request {
-        val pageHeaders = headers.newBuilder().apply {
-            add("Host", page.imageUrl!!.toHttpUrl().host)
-        }.build()
-        return GET(page.imageUrl!!, pageHeaders)
+    private suspend fun getPages(url: String, body: RequestBody): Response {
+        suspend fun post() = client.post(
+            url,
+            headersBuilder().set("next-action", actionId).build(),
+            Fetch.DOCUMENT,
+            body,
+            ensureSuccess = false,
+        )
+
+        post().let {
+            if (it.code != 404) return it
+            it.close()
+        }
+
+        for (
+        src in client.get(url, headers, Fetch.DOCUMENT).asJsoup()
+            .select("script[src*=.js]").eachAttr("abs:src").distinct()
+        ) {
+            val js = client.get(src, headers, Fetch.DOCUMENT).body.string()
+
+            for (match in ACTION_HASH_REGEX.findAll(js)) {
+                val id = match.groupValues[1]
+                actionId = id
+                post().let {
+                    if (it.code != 404) return it
+                    it.close()
+                }
+            }
+        }
+
+        error("No working action ID")
     }
 
     // ============================== Filters ==============================
@@ -244,13 +270,13 @@ abstract class InfinityScans : KeiSource() {
 
     // ============================= Utilities =============================
 
-    private fun String?.parseStatus(): Int = when {
-        this == null -> SManga.UNKNOWN
-        listOf("ongoing", "publishing").any { this.contains(it, ignoreCase = true) } -> SManga.ONGOING
-        this.contains("hiatus", ignoreCase = true) -> SManga.ON_HIATUS
-        this.contains("completed", ignoreCase = true) -> SManga.COMPLETED
-        listOf("dropped", "cancelled").any { this.contains(it, ignoreCase = true) } -> SManga.CANCELLED
-        else -> SManga.UNKNOWN
+    private fun String?.parseStatus(): SManga.Status = when {
+        this == null -> SManga.Status.UNKNOWN
+        listOf("ongoing", "publishing").any { this.contains(it, ignoreCase = true) } -> SManga.Status.ONGOING
+        this.contains("hiatus", ignoreCase = true) -> SManga.Status.ON_HIATUS
+        this.contains("completed", ignoreCase = true) -> SManga.Status.COMPLETED
+        listOf("dropped", "cancelled").any { this.contains(it, ignoreCase = true) } -> SManga.Status.CANCELLED
+        else -> SManga.Status.UNKNOWN
     }
 
     private fun Element.getInfo(name: String): String? = selectFirst("div:has(>span:matches($name:))")?.ownText()
@@ -261,7 +287,11 @@ abstract class InfinityScans : KeiSource() {
 
     companion object {
         private const val DEFAULT_SLUG_HASH = "d806990541c8"
+        private const val DEFAULT_ACTION_ID = "60610a8a90f941d06db8af699e17f246116e26badf"
         private const val PREF_SLUG_HASH = "pref_slug_hash"
+        private const val PREF_ACTION_ID = "pref_action_id"
+
         private val HASH_REGEX = Regex("NEXT_REDIRECT.*https.+?-(\\w+);")
+        private val ACTION_HASH_REGEX = Regex("""createServerReference\)\(\W(\w+)""")
     }
 }

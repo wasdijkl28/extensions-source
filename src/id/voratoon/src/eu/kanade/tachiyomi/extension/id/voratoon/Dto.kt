@@ -1,8 +1,8 @@
 package eu.kanade.tachiyomi.extension.id.voratoon
 
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
 import keiyoushi.utils.tryParse
 import kotlinx.serialization.Serializable
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -10,9 +10,25 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlin.time.Instant
 
 @Serializable
-class SeriesListResponse(
-    val data: List<SeriesItem>,
-    val meta: Meta? = null,
+class BrowseDto(
+    val series: List<SeriesItem>,
+    val seriesMeta: Meta? = null,
+)
+
+@Serializable
+class FilterPayloadDto(
+    val genres: List<GenreItem>,
+)
+
+@Serializable
+class SeriesDetailsDto(
+    val series: List<SeriesItem>,
+    val chapters: List<ChapterItem>,
+)
+
+@Serializable
+class ChapterPageDto(
+    val chapter: ChapterItem,
 )
 
 @Serializable
@@ -23,16 +39,16 @@ class SeriesItem(
     fun toSManga(): SManga = SManga.create().apply {
         url = "/series/${data.slug ?: id}"
         title = data.title
-        thumbnail_url = data.coverImage
+        thumbnailUrl = data.coverImage
         author = data.author
         description = data.synopsis
-        genre = data.genres?.joinToString { it.data.name } ?: ""
+        genres = data.genres?.map { it.data.name }.orEmpty()
         status = when (data.status?.lowercase()) {
-            "ongoing", "on going" -> SManga.ONGOING
-            "completed", "complete" -> SManga.COMPLETED
-            "hiatus" -> SManga.ON_HIATUS
-            "cancelled", "canceled" -> SManga.CANCELLED
-            else -> SManga.UNKNOWN
+            "ongoing", "on going" -> SManga.Status.ONGOING
+            "completed", "complete" -> SManga.Status.COMPLETED
+            "hiatus" -> SManga.Status.ON_HIATUS
+            "cancelled", "canceled" -> SManga.Status.CANCELLED
+            else -> SManga.Status.UNKNOWN
         }
         initialized = true
     }
@@ -60,27 +76,16 @@ class GenreInfo(
 )
 
 @Serializable
-class GenreResponse(
-    val data: List<GenreItem>,
-)
-
-@Serializable
 class GenreItem(
-    val id: Int,
     private val data: GenreInfo,
 ) {
-    fun toPair(): Pair<String, String> = data.name to id.toString()
+    fun toPair(): Pair<String, String> = data.name to data.name.lowercase()
 }
 
 @Serializable
 class Meta(
     val page: Int? = null,
     val lastPage: Int? = null,
-)
-
-@Serializable
-class SeriesDetailResponse(
-    val data: SeriesItem,
 )
 
 @Serializable
@@ -99,12 +104,12 @@ class ChapterItem(
         } else {
             "Chapter $formattedIndex: ${data.title}"
         }
-        date_upload = parseChapterDate(createdAt ?: updatedAt ?: "")
-        chapter_number = index
+        dateUpload = parseChapterDate(createdAt ?: updatedAt ?: "")
+        chapterNumber = index
     }
 
-    fun toPageList(): List<Page> = data.images?.mapIndexed { index, imageUrl ->
-        Page(index, imageUrl = imageUrl)
+    fun toPageList(chapterUrl: String = ""): List<Page> = data.images?.mapIndexed { index, imageUrl ->
+        Page(index, url = chapterUrl, imageUrl = imageUrl)
     } ?: emptyList()
 }
 
@@ -113,16 +118,6 @@ class ChapterData(
     val index: Float? = null,
     val title: String? = null,
     val images: List<String>? = null,
-)
-
-@Serializable
-class ChapterListResponse(
-    val data: List<ChapterItem>,
-)
-
-@Serializable
-class ChapterDetailResponse(
-    val data: ChapterItem,
 )
 
 private fun parseChapterDate(dateString: String): Long = Instant.tryParse(dateString)

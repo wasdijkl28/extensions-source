@@ -6,13 +6,12 @@ plugins {
 
 keiyoushi {
     name = "Fleur Blanche"
-    versionCode = 6
-    contentWarning = ContentWarning.NSFW // or MIXED, please confirm
-    libVersion = "1.6"
+    versionCode = 7
+    contentWarning = ContentWarning.NSFW
     theme = "madara"
 
     source {
         lang = "pt-BR"
-        baseUrl = "https://fbsscan.com"
+        baseUrl = "https://squadxfbs.com"
     }
 }

@@ -2,15 +2,16 @@ package eu.kanade.tachiyomi.extension.ko.wolfdotcom
 
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.utils.MarkdownDescription
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.parseAs
@@ -20,6 +21,7 @@ import keiyoushi.utils.tryParseDate
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
 import org.jsoup.nodes.Document
 import java.net.URLEncoder
 import java.time.format.DateTimeFormatter
@@ -48,21 +50,22 @@ abstract class Wolf : KeiSource() {
         else -> "view"
     }
 
+    // Old domains serve a notice linking the current one
+    override suspend fun fetchBaseUrls(client: OkHttpClient): List<String> = listOfNotNull(
+        client.get(baseUrl, Fetch.DOCUMENT).asJsoup()
+            .selectFirst(".card a.main-btn")
+            ?.absUrl("href"),
+    )
+
     private val sortOptions get() = if (isComic) {
         listOf("최신순" to "n", "인기순" to "f")
     } else {
         listOf("최신순" to "n", "신작순" to "r", "인기순" to "f")
     }
 
-    // ============================== Popular ==============================
+    override suspend fun getPopularMangaList(page: Int): MangasPage = getSearchMangaList(page, "", FilterList(SortFilter(sortOptions, "f")))
 
-    override suspend fun getPopularManga(page: Int): MangasPage = getSearchMangaList(page, "", FilterList(SortFilter(sortOptions, "f")))
-
-    // ============================== Latest ===============================
-
-    override suspend fun getLatestUpdates(page: Int): MangasPage = getSearchMangaList(page, "", FilterList(SortFilter(sortOptions, "n")))
-
-    // ============================== Search ===============================
+    override suspend fun getLatestMangaList(page: Int): MangasPage = getSearchMangaList(page, "", FilterList(SortFilter(sortOptions, "n")))
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val url = if (query.isNotBlank()) {
@@ -90,7 +93,7 @@ abstract class Wolf : KeiSource() {
             SManga.create().apply {
                 url = el.absUrl("href").toHttpUrl().queryParameter("toon")!!
                 title = el.selectFirst(".t-title")!!.text()
-                thumbnail_url = el.selectFirst(".t-img img")?.absUrl("src")
+                thumbnailUrl = el.selectFirst(".t-img img")?.absUrl("src")
             }
         }
 
@@ -99,14 +102,12 @@ abstract class Wolf : KeiSource() {
 
     private fun Document.hasNextPage() = selectFirst(".pagi .pg-btn.on + a.pg-btn") != null
 
-    // ============================== Details ==============================
-
     override fun getMangaUrl(manga: SManga): String = baseUrl.toHttpUrl().newBuilder()
         .addPathSegment(entryPath)
         .addQueryParameter("toon", manga.url)
         .toString()
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
@@ -116,9 +117,11 @@ abstract class Wolf : KeiSource() {
 
         val updatedManga = manga.apply {
             title = document.selectFirst("h1.w-title")!!.text()
-            thumbnail_url = document.selectFirst(".thumb-wrap img")?.absUrl("src")
-            description = document.selectFirst(".summary")?.text()
-            genre = document.select(".genre-tags a.gtag").joinToString { it.text().removePrefix("#") }
+            thumbnailUrl = document.selectFirst(".thumb-wrap img")?.absUrl("src")
+            description = MarkdownDescription.Builder()
+                .description(document.selectFirst(".summary"))
+                .build()
+            genres = document.select(".genre-tags a.gtag").map { it.text().removePrefix("#") }
         }
 
         if (!fetchChapters) return SMangaUpdate(updatedManga, chapters)
@@ -134,7 +137,7 @@ abstract class Wolf : KeiSource() {
                         chapUrl.queryParameter("num")!!,
                     ).toJsonString()
                     name = el.selectFirst(".ep-title")!!.text()
-                    date_upload = dateFormat.tryParseDate(el.selectFirst(".ep-date")?.text())
+                    dateUpload = dateFormat.tryParseDate(el.selectFirst(".ep-date")?.text())
                 }
             }
             if (!document.hasNextPage()) break
@@ -149,8 +152,6 @@ abstract class Wolf : KeiSource() {
 
         return SMangaUpdate(updatedManga, updatedChapters)
     }
-
-    // ============================= Chapters ==============================
 
     @Serializable
     class ChapterUrl(
@@ -168,8 +169,6 @@ abstract class Wolf : KeiSource() {
             .toString()
     }
 
-    // =============================== Pages ===============================
-
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val document = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
 
@@ -177,8 +176,6 @@ abstract class Wolf : KeiSource() {
             Page(idx, imageUrl = img.absUrl("data-src"))
         }
     }
-
-    // ============================== Filters ==============================
 
     override val supportsFilterFetching get() = !isPhoto
 

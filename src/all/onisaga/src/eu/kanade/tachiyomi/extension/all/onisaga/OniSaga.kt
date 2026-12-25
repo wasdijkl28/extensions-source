@@ -1,861 +1,269 @@
 package eu.kanade.tachiyomi.extension.all.onisaga
 
-import android.content.SharedPreferences
-import androidx.preference.ListPreference
-import androidx.preference.MultiSelectListPreference
+import android.util.LruCache
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
-import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.source.ConfigurableSource
-import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
+import keiyoushi.lib.i18n.Intl
 import keiyoushi.network.Fetch
-import keiyoushi.network.get
+import keiyoushi.network.fetch
+import keiyoushi.network.head
 import keiyoushi.network.post
-import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
-import keiyoushi.utils.asJsoup
-import keiyoushi.utils.firstInstanceOrNull
-import keiyoushi.utils.getPreferences
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.utils.firstInstance
+import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
-import keiyoushi.utils.string
 import keiyoushi.utils.toJsonRequestBody
+import keiyoushi.utils.toJsonString
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
-import okhttp3.Headers
+import okhttp3.FormBody
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.jsoup.Jsoup
-import org.jsoup.nodes.Document
-import org.jsoup.nodes.Element
+import okhttp3.Response
+import kotlin.time.Clock
 
 @Source
 abstract class OniSaga :
     KeiSource(),
     ConfigurableSource {
 
-    // Returns the uppercase language code required by the Livewire updates payload
-    private val langCode: String? get() = when (lang) {
-        "en" -> "EN"
-        "fr" -> "FR"
-        "ja" -> "JA"
-        "pt-BR" -> "PT-BR"
-        "pt" -> "PT"
-        "es-419" -> "ES-LA"
-        "es" -> "ES"
-        else -> null
-    }
+    private val preferences by getPreferencesLazy()
 
-    private val livewireJson = Json {
-        encodeDefaults = true
-    }
-
-    override fun OkHttpClient.Builder.configureClient() = apply {
-        rateLimit(4)
-    }
-
-    @Volatile private var cachedStateUrl: String? = null
-
-    @Volatile private var cachedState: LivewireState? = null
-
-    private val apiLock = Mutex()
-
-    @Volatile private var lastRequestTime = 0L
-
-    private val preferences: SharedPreferences = getPreferences()
-
-    private fun buildLivewireHeaders(referer: String): Headers = headersBuilder()
-        .set("X-Livewire", "")
-        .set("Accept", "application/json")
-        .set("X-Requested-With", "XMLHttpRequest")
-        .set("Origin", baseUrl)
-        .set("Referer", referer)
-        .build()
-
-    // =============================== Popular Manga ===============================
-
-    override suspend fun getPopularManga(page: Int): MangasPage {
-        val updates = PostFilterUpdatesDto(
-            platform = typePref(),
-            status = statusPref(),
-            sort = "view",
-        )
-        return fetchMangaLivewirePage("$baseUrl/browse", page, updates)
-    }
-
-    // ================================ Latest Manga ================================
-
-    override suspend fun getLatestUpdates(page: Int): MangasPage {
-        val updates = PostFilterUpdatesDto(
-            platform = typePref(),
-            status = statusPref(),
-        )
-        return fetchMangaLivewirePage("$baseUrl/browse", page, updates)
-    }
-
-    // ========================= Livewire Pagination Logic ==========================
-
-    private suspend fun fetchMangaLivewirePage(
-        url: String,
-        page: Int,
-        updates: PostFilterUpdatesDto? = null,
-    ): MangasPage {
-        val prefExcluded = excludedGenresPref()
-
-        val state = if (cachedStateUrl == url && cachedState != null) {
-            cachedState!!
-        } else {
-            val doc = client.get(url, Fetch.DOCUMENT).asJsoup()
-
-            if (page == 1 && updates == null && prefExcluded.isEmpty()) {
-                return parseMangaList(doc)
-            }
-
-            val newState = doc.extractLivewireState("post-filter")
-                ?: throw Exception("Could not find Livewire state for pagination")
-
-            cachedStateUrl = url
-            cachedState = newState
-            newState
-        }
-
-        val effectiveUpdates = (updates ?: PostFilterUpdatesDto()).also { dto ->
-            if (prefExcluded.isNotEmpty()) {
-                dto.excludeGenre = (dto.excludeGenre + prefExcluded).distinct()
-            }
-        }
-
-        val request = MangaLivewireRequest(
-            token = state.token,
-            components = listOf(
-                MangaLivewireRequest.Component(
-                    snapshot = state.snapshot,
-                    updates = effectiveUpdates,
-                    calls = listOf(
-                        LivewireCall(
-                            method = "gotoPage",
-                            params = listOf(page.toString()),
-                        ),
-                    ),
-                ),
-            ),
-        )
-
-        val dto = client.post(
-            "$baseUrl/livewire/update",
-            buildLivewireHeaders(url.substringBefore("?")),
-            Fetch.XHR,
-            request.toJsonRequestBody(livewireJson),
-        ).parseAs<LivewireResponse>()
-
-        dto.components.firstOrNull()?.snapshot?.let { newSnapshot ->
-            cachedState = LivewireState(newSnapshot, state.token)
-        }
-
-        val html = dto.components.firstOrNull()?.effects?.html ?: ""
-
-        return parseMangaList(Jsoup.parseBodyFragment(html, baseUrl))
-    }
-
-    private fun parseMangaList(doc: Document): MangasPage {
-        val showNsfw = preferences.getBoolean(PREF_NSFW_KEY, false)
-        val mangas = doc.select("div.relative.group").mapNotNull { it.toSManga(showNsfw) }
-
-        val hasNextPage = doc.select("[wire:click*=nextPage]").any {
-            !it.hasAttr("disabled")
-        }
-
-        return MangasPage(mangas, hasNextPage)
-    }
-
-    // =================================== Search ===================================
-
-    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
-        val url = if (query.isNotBlank()) {
-            baseUrl.toHttpUrl().newBuilder()
-                .addPathSegment("search")
-                .addPathSegment(query)
-                .build()
-                .toString()
-        } else {
-            "$baseUrl/browse"
-        }
-        val updates = buildUpdatesFromFilters(filters)
-        return fetchMangaLivewirePage(url, page, updates)
-    }
-
-    private fun buildUpdatesFromFilters(filters: FilterList): PostFilterUpdatesDto? {
-        val typeFilter = filters.firstInstanceOrNull<TypeFilter>()
-        val statusFilter = filters.firstInstanceOrNull<StatusFilter>()
-        val sortFilter = filters.firstInstanceOrNull<SortFilter>()
-        val minChaptersFilter = filters.firstInstanceOrNull<MinChaptersFilter>()
-        val groupFilter = filters.firstInstanceOrNull<GroupFilter>()
-        val releaseStartFilter = filters.firstInstanceOrNull<ReleaseStartFilter>()
-        val releaseEndFilter = filters.firstInstanceOrNull<ReleaseEndFilter>()
-
-        val genreFilter = filters.firstInstanceOrNull<GenreFilter>()
-        val includeGenres = genreFilter?.state?.filter { it.state == Filter.TriState.STATE_INCLUDE }?.map { it.id }.orEmpty()
-        val excludeGenres = genreFilter?.state?.filter { it.state == Filter.TriState.STATE_EXCLUDE }?.map { it.id }.orEmpty()
-
-        val dto = PostFilterUpdatesDto(
-            platform = typeFilter?.toUriPart() ?: "",
-            status = statusFilter?.toUriPart() ?: "",
-            sort = sortFilter?.toUriPart() ?: "created_at",
-            minChapters = minChaptersFilter?.toUriPart() ?: "",
-            group = groupFilter?.state?.trim()?.ifBlank { null },
-            releaseStart = releaseStartFilter?.state?.trim()?.ifBlank { null },
-            releaseEnd = releaseEndFilter?.state?.trim()?.ifBlank { null },
-            genre = includeGenres,
-            excludeGenre = excludeGenres,
-        )
-
-        return if (dto.platform.isEmpty() && dto.status.isEmpty() && dto.sort == "created_at" &&
-            dto.minChapters.isEmpty() && dto.group == null && dto.releaseStart == null && dto.releaseEnd == null &&
-            dto.genre.isEmpty() && dto.excludeGenre.isEmpty()
-        ) {
-            null
-        } else {
-            dto
-        }
-    }
-
-    // ================================== Filters ===================================
-
-    override fun getFilterList(data: JsonElement?): FilterList = FilterList(
-        TypeFilter(),
-        GenreFilter(genreList.map { GenreTriState(it.first, it.second) }),
-        StatusFilter(),
-        MinChaptersFilter(),
-        GroupFilter(),
-        ReleaseStartFilter(),
-        ReleaseEndFilter(),
-        SortFilter(),
+    private val intl = Intl(
+        language = lang.substringBefore('-'),
+        baseLanguage = "en",
+        availableLanguages = setOf("en", "es", "fr", "ja", "pt"),
+        classLoader = this::class.java.classLoader!!,
     )
 
-    // =============================== Manga Details ===============================
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = addInterceptor(::interceptPages)
 
-    override suspend fun fetchMangaUpdate(
+    // Sources of other languages may have stated the age already, so the listings leave adult titles out themselves
+    private val defaultRatings get() = if (showAdult) null else NON_ADULT_RATINGS
+
+    private val baseHttpUrl get() = baseUrl.toHttpUrl()
+
+    private val siteLanguage get() = lang.takeIf { it != "all" }
+
+    // The API pages with signed cursors: the one for the next page of each listing
+    private val cursors = LruCache<String, String>(8)
+
+    override val supportsLatest = false
+
+    override suspend fun getPopularMangaList(page: Int): MangasPage = browse(page, BrowseInput(PAGE_SIZE, ratings = defaultRatings, languages = siteLanguage?.let(::listOf)))
+
+    override suspend fun getLatestMangaList(page: Int): MangasPage = throw UnsupportedOperationException()
+
+    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
+        val yearFrom = filters.firstInstance<YearFromFilter>().year
+        val yearTo = filters.firstInstance<YearToFilter>().year
+        val input = BrowseInput(
+            limit = PAGE_SIZE,
+            query = query.trim().ifEmpty { null },
+            genres = filters.firstInstance<GenreFilter>().terms,
+            themes = filters.firstInstance<ThemeFilter>().terms,
+            tags = filters.firstInstance<TagFilter>().terms,
+            origin = filters.firstInstance<TypeFilter>().checked,
+            form = filters.firstInstance<FormatFilter>().checked,
+            status = filters.firstInstance<StatusFilter>().checked,
+            demographic = filters.firstInstance<DemographicFilter>().checked,
+            ratings = filters.firstInstance<RatingFilter>().checked ?: defaultRatings,
+            year = if (yearFrom != null || yearTo != null) YearRange(yearFrom, yearTo) else null,
+            languages = siteLanguage?.let(::listOf),
+            sort = filters.firstInstance<SortFilter>().value,
+        )
+        return browse(page, input)
+    }
+
+    private suspend fun browse(page: Int, input: BrowseInput): MangasPage {
+        val listing = input.toJsonString()
+        if (page > 1) input.cursor = cursors[listing]!!
+        val result = rpc<BrowseInput, BrowseDto>("catalog/browse", input)
+        result.nextCursor?.let { cursors.put(listing, it) }
+        return MangasPage(result.items.map { it.toSManga(baseHttpUrl) }, result.nextCursor != null)
+    }
+
+    override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
+        if (url.host.removePrefix("www.") != baseHttpUrl.host) return null
+        val slug = url.pathSegments.getOrNull(1)?.takeIf { it.isNotEmpty() } ?: return null
+        val path = when (url.pathSegments[0]) {
+            "title", "read" -> "/title/$slug"
+            "manga" -> "/manga/$slug"
+            else -> return null
+        }
+        return getMangaUpdate(SManga(url = path, title = slug), emptyList(), fetchDetails = true, fetchChapters = false).manga()
+    }
+
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val url = getMangaUrl(manga)
-        val doc = client.get(url, Fetch.DOCUMENT).asJsoup()
-
-        val details = mangaDetailsParse(doc)
-        val chapterList = if (fetchChapters) fetchChapterList(doc) else chapters
-
-        return SMangaUpdate(details, chapterList)
+        val title = titleView(titleSlug(manga), siteLanguage)
+        return SMangaUpdate(
+            manga = { title.toSManga(baseHttpUrl, intl) },
+            chapters = { if (fetchChapters) chapterList(title) else chapters },
+        )
     }
 
-    private fun mangaDetailsParse(doc: Document): SManga {
-        val nsfwSpan = doc.selectFirst("span:containsOwn(18+)")
-        nsfwSpan?.closest("div.absolute.inset-0.z-20")?.remove()
+    private suspend fun titleView(slug: String, language: String?, stream: String? = null, cursor: String? = null): TitleDto = try {
+        rpc("account/titleView", TitleInput(slug, language, stream, chapters = "all", order = "desc", cursor = cursor))
+    } catch (e: HttpException) {
+        if (e.code == 404 && !showAdult) throw Exception(intl["adult_title_hidden"])
+        throw e
+    }
 
-        val badgeRow = doc.selectFirst("div.flex.items-center.gap-2.justify-center.mb-2")
+    private suspend fun chapterList(title: TitleDto): List<SChapter> = coroutineScope {
+        val languages = siteLanguage?.let(::listOf) ?: title.model.options.languages.map { it.language }.distinct()
+        languages.map { language -> async { languageChapters(title, language) } }.awaitAll().flatten()
+            .sortedByDescending { it.first }.map { it.second }
+    }
 
-        var bannerUrl = doc.selectFirst("img.absolute")?.let { resolveImageUrl(it) }
+    // Each chapter with its place in the story, which orders the languages of the "all" source among each other
+    private suspend fun languageChapters(title: TitleDto, language: String): List<Pair<Double, SChapter>> {
+        val scope = title.model.scope
+        // Some languages are only, or almost only, in another numbering of the title ("stream")
+        val stream = title.model.options.languages.filter { it.language == language }
+            .maxByOrNull { it.readableUnits }?.streamId ?: return emptyList()
 
-        val slug = doc.location().toHttpUrl().pathSegments.lastOrNull { it.isNotBlank() }
-
-        return SManga.create().apply {
-            title = doc.selectFirst("h1")?.text()
-                ?: doc.selectFirst("[data-flux-heading]")?.text()
-                ?: throw Exception("Could not find manga title")
-
-            thumbnail_url = doc.selectFirst(".w-32 > picture:nth-child(1) > img:nth-child(3)")?.let { resolveImageUrl(it) }
-
-            // If banner and cover are the same, do not display banner
-            if (bannerUrl == thumbnail_url) {
-                bannerUrl = null
+        val chapters = mutableListOf<Pair<Double, SChapter>>()
+        var page = if (scope.language == language && scope.streamId == stream) title else titleView(title.slug, language, stream)
+        while (true) {
+            val rows = (page.model.list ?: throw Exception(intl["chapters_unavailable"])).rows
+            val groupNames = page.model.options.groups.associate { it.id to it.name }
+            rows.items.flatMapTo(chapters) { chapter ->
+                chapter.toSChapters(page.slug, groupNames, showLanguage = siteLanguage == null).map { chapter.storyOrder to it }
             }
-
-            memo = buildJsonObject {
-                slug?.let { put("slug", it) }
-            }
-
-            val infoSection = doc.selectFirst("div.flex.flex-col.md\\:flex-row")
-
-            author = infoSection?.select("a[href*=\"/author/\"]")?.joinToString { it.text() }
-
-            genre = buildString {
-                val types = badgeRow?.select("div[data-flux-badge]")?.mapNotNull { badge ->
-                    val text = badge.text().lowercase()
-                    if (text in listOf("manga", "manhwa", "manhua", "shounen", "seinen", "shoujo", "josei")) {
-                        text.replaceFirstChar { it.uppercase() }
-                    } else {
-                        null
-                    }
-                } ?: emptyList()
-                append(types.joinToString())
-
-                val tags = infoSection?.select("a[href*=\"/genre/\"]")?.map { it.text() } ?: emptyList()
-                if (tags.isNotEmpty()) {
-                    if (isNotEmpty()) append(", ")
-                    append(tags.joinToString())
-                }
-            }
-
-            status = parseStatus(doc)
-
-            description = buildString {
-                val meta = mutableListOf<String>()
-
-                badgeRow?.selectFirst("span:has(> span.size-1\\.5)")?.text()?.let { meta.add("**Status:** $it") }
-
-                badgeRow?.select("span")?.firstOrNull { ORIGIN_REGEX.containsMatchIn(it.text()) }?.text()?.let { meta.add("**Origin:** $it") }
-
-                badgeRow?.select("span")?.firstOrNull { it.text().matches(YEAR_REGEX) }?.text()?.let { meta.add("**Year:** $it") }
-
-                doc.selectFirst("span.text-xs:matchesOwn(^\\d+\\.\\d+)")?.text()
-                    ?.replace(RATING_REGEX, "$1")
-                    ?.let { meta.add("**Rating:** $it") }
-
-                val trackers = mutableListOf<String>()
-                doc.selectFirst("a[href*=\"anilist.co\"]")?.attr("abs:href")?.let { trackers.add("[AniList]($it)") }
-                doc.selectFirst("a[href*=\"myanimelist.net\"]")?.attr("abs:href")?.let { trackers.add("[MAL]($it)") }
-                if (trackers.isNotEmpty()) meta.add("**Trackers:** ${trackers.joinToString(" | ")}")
-
-                if (meta.isNotEmpty()) {
-                    append(meta.joinToString(" | "))
-                    append("\n\n---\n\n")
-                }
-
-                doc.selectFirst("p.leading-relaxed")?.text()?.let {
-                    append(it)
-                }
-
-                doc.selectFirst("p[class*=\"text-[13px]\"]")?.text()?.let { altText ->
-                    if (altText.isNotEmpty()) {
-                        val altTitles = altText.split(INTERPUNCT_REGEX).filter { it.isNotEmpty() }
-                        if (altTitles.isNotEmpty()) {
-                            append("\n\n**Alternative Titles:**\n")
-                            altTitles.forEach { t -> append("- $t\n") }
-                        }
-                    }
-                }
-
-                if (!bannerUrl.isNullOrBlank()) {
-                    append("\n\n![Banner]($bannerUrl)")
-                }
-            }
+            page = titleView(page.slug, language, stream, rows.nextCursor ?: break)
         }
-    }
-
-    private fun parseStatus(doc: Document): Int {
-        val statusText = (
-            doc.selectFirst("span:has(> span.size-1\\.5)")?.text()
-                ?: doc.selectFirst("span.inline-flex:matchesOwn(Completed|Ongoing|Hiatus|Cancelled)")?.text()
-            )
-            ?.lowercase() ?: return SManga.UNKNOWN
-
-        return when {
-            statusText.contains("ongoing") || statusText.contains("releasing") -> SManga.ONGOING
-            statusText.contains("completed") -> SManga.COMPLETED
-            statusText.contains("hiatus") -> SManga.ON_HIATUS
-            statusText.contains("cancelled") || statusText.contains("dropped") -> SManga.CANCELLED
-            else -> SManga.UNKNOWN
-        }
-    }
-
-    private fun resolveImageUrl(img: Element): String? {
-        val src = img.attr("data-src")
-            .ifEmpty { img.attr("data-lazy-src") }
-            .ifEmpty { img.attr("src") }
-            .takeIf { it.isNotEmpty() && !it.startsWith("data:") }
-            ?: return null
-
-        return baseUrl.toHttpUrl().resolve(src)?.toString()
-    }
-
-    private fun Element.toSManga(showNsfw: Boolean): SManga? {
-        val nsfwSpan = selectFirst("span:containsOwn(18+)")
-        if (nsfwSpan != null && !showNsfw) return null
-        nsfwSpan?.closest("div.absolute.inset-0.z-20")?.remove()
-
-        val linkEl = if (tagName() == "a") this else selectFirst("a[href*=\"/manga/\"]")
-        if (linkEl == null) return null
-
-        val href = linkEl.absUrl("href")
-        val httpUrl = href.toHttpUrlOrNull() ?: return null
-        val pathSegments = httpUrl.pathSegments.filter { it.isNotBlank() }
-        if (pathSegments.firstOrNull()?.equals("manga", true) != true || pathSegments.size < 2) return null
-
-        val slug = pathSegments[1]
-
-        val titleEl = selectFirst("div[data-flux-heading], h3, h4") ?: selectFirst("a[title]") ?: linkEl
-        val currentTitle = titleEl.attr("title").ifEmpty { titleEl.text() }
-        if (currentTitle.isEmpty()) return null
-
-        val currentThumb = selectFirst("img[alt]:not([alt=''])")?.let { resolveImageUrl(it) }
-            ?: selectFirst("img")?.let { resolveImageUrl(it) }
-
-        return SManga.create().apply {
-            title = currentTitle
-            thumbnail_url = currentThumb
-            setUrlWithoutDomain(href)
-            memo = buildJsonObject {
-                put("slug", slug)
-            }
-        }
-    }
-
-    // =============================== Related Manga ===============================
-
-    override val supportsRelatedMangas get() = true
-
-    override suspend fun fetchRelatedMangaList(manga: SManga): List<SManga> {
-        val doc = client.get(baseUrl + manga.url, Fetch.DOCUMENT).asJsoup()
-        return relatedMangaListParse(doc)
-    }
-
-    private fun relatedMangaListParse(doc: Document): List<SManga> {
-        val currentUrl = doc.location().toHttpUrl().encodedPath
-        val showNsfw = preferences.getBoolean(PREF_NSFW_KEY, false)
-
-        val heading = doc.select("div[data-flux-heading], h3, h2")
-            .firstOrNull {
-                val text = it.text().lowercase()
-                text.contains("recommended") || text.contains("related") || text.contains("you may also like")
-            } ?: return emptyList()
-
-        val section = heading.parents().firstOrNull { it.select("div.relative.group, a[href*='/manga/']").size > 1 }
-            ?: return emptyList()
-
-        return section.select("div.relative.group, a[href*='/manga/']:has(img)")
-            .mapNotNull { it.toSManga(showNsfw) }
-            .filter { it.url != currentUrl }
-            .distinctBy { it.url }
-    }
-
-    // ================================= Chapters ==================================
-
-    private suspend fun fetchChapterList(doc: Document): List<SChapter> = coroutineScope {
-        val nsfwSpan = doc.selectFirst("span:containsOwn(18+)")
-        nsfwSpan?.closest("div.absolute.inset-0.z-20")?.remove()
-
-        val state = doc.extractLivewireState("manga.chapter-list")
-            ?: return@coroutineScope emptyList()
-
-        // If langCode is null (the "all" source), loop through all 7 languages in parallel
-        val langCodes = langCode?.let { listOf(it) }
-            ?: listOf("EN", "FR", "JA", "PT-BR", "PT", "ES-LA", "ES")
-
-        val deferredChapters = langCodes.map { code ->
-            async {
-                var currentSnapshot = state.snapshot
-                var prevChapterCount = 0
-                var langChapters = emptyList<SChapter>()
-
-                while (true) {
-                    val request = ChapterLivewireRequest(
-                        token = state.token,
-                        components = listOf(
-                            ChapterLivewireRequest.Component(
-                                snapshot = currentSnapshot,
-                                updates = ChapterUpdatesDto(language = code),
-                                calls = listOf(LivewireCall(method = "loadMoreChapters")),
-                            ),
-                        ),
-                    )
-
-                    val dto = client.post(
-                        "$baseUrl/livewire/update",
-                        buildLivewireHeaders(doc.location()),
-                        Fetch.XHR,
-                        request.toJsonRequestBody(livewireJson),
-                    ).parseAs<LivewireResponse>()
-
-                    val html = dto.components.firstOrNull()?.effects?.html ?: break
-                    val chapterDoc = Jsoup.parseBodyFragment(html, baseUrl)
-
-                    langChapters = parseChaptersFromDoc(chapterDoc, code, langCode == null)
-
-                    if (langChapters.size <= prevChapterCount) break
-
-                    prevChapterCount = langChapters.size
-                    currentSnapshot = dto.components.firstOrNull()?.snapshot ?: break
-                }
-                langChapters
-            }
-        }
-
-        deferredChapters.awaitAll().flatten().distinctBy { it.url }
-            .sortedByDescending {
-                CHAPTER_NUMBER_REGEX.find(it.name)?.groupValues?.get(1)?.toFloatOrNull() ?: 0f
-            }
-    }
-
-    private fun parseChaptersFromDoc(doc: Document, langCode: String, isAllSource: Boolean): List<SChapter> {
-        val chapters = mutableListOf<SChapter>()
-
-        // langCode is already uppercase ("EN", "FR", etc.)
-        val langDisplay = langCode
-
-        // Pattern 1: Direct chapter links (no dropdown)
-        doc.select("a.gap-4:has(div[data-flux-heading])").forEach { el ->
-            val headingText = el.selectFirst("div[data-flux-heading]")?.text()?.replace("Chapter ", "")
-            val number = headingText?.ifBlank { null } ?: el.selectFirst("div.w-10")?.text() ?: return@forEach
-
-            val url = el.absUrl("href").ifEmpty { el.attr("href") }
-            if (url.isEmpty() || !url.contains("/read/")) return@forEach
-
-            val textEl = el.selectFirst("p[data-flux-text]")
-            val details = textEl?.text()?.replace(" - ", " · ")?.split(INTERPUNCT_REGEX)?.filter { it.isNotEmpty() } ?: emptyList()
-
-            val dateStr = details.firstOrNull {
-                val lower = it.lowercase()
-                lower.contains("ago") || lower.contains("today") || lower.contains("yesterday")
-            } ?: ""
-
-            chapters.add(
-                SChapter.create().apply {
-                    name = "Chapter $number"
-                    scanlator = if (isAllSource) langCode else null
-                    date_upload = parseChapterDate(dateStr)
-                    setUrlWithoutDomain(url)
-                },
-            )
-        }
-
-        // Pattern 2: Dropdowns (multiple versions/groups)
-        doc.select("ui-dropdown:has(button div[data-flux-heading])").forEach { dropdown ->
-            val button = dropdown.selectFirst("button") ?: return@forEach
-
-            val headingText = button.selectFirst("div[data-flux-heading]")?.text()?.replace("Chapter ", "")
-            val number = headingText?.ifBlank { null } ?: button.selectFirst("div.w-10")?.text() ?: return@forEach
-
-            val textEl = button.selectFirst("p[data-flux-text]")
-            val details = textEl?.text()?.replace(" - ", " · ")?.split(INTERPUNCT_REGEX)?.filter { it.isNotEmpty() } ?: emptyList()
-            val dateStr = details.firstOrNull {
-                val lower = it.lowercase()
-                lower.contains("ago") || lower.contains("today") || lower.contains("yesterday")
-            } ?: ""
-
-            val links = dropdown.select("ui-menu a[data-flux-menu-item]")
-            var unknownCount = 1
-
-            links.forEach { linkEl ->
-                val url = linkEl.absUrl("href").ifEmpty { linkEl.attr("href") }
-                if (url.isEmpty() || !url.contains("/read/")) return@forEach
-
-                // Extract group name from the span inside the menu item
-                val group = linkEl.selectFirst("span.text-sm")?.text()
-                    ?: linkEl.selectFirst("div.flex.items-center.gap-2 > span:not(.ml-auto)")?.text()
-                    ?: ""
-
-                // If group is missing or "Unknown group", name them Unknown 1, Unknown 2...
-                val groupName = when {
-                    group.isBlank() || group.equals("Unknown group", true) -> "Unknown $unknownCount"
-                    else -> group
-                }
-                if (group.isBlank() || group.equals("Unknown group", true)) unknownCount++
-
-                chapters.add(
-                    SChapter.create().apply {
-                        name = "Chapter $number"
-                        // Append language to scanlator if it's the "all" source
-                        scanlator = if (isAllSource) "$langDisplay - $groupName" else groupName
-                        date_upload = parseChapterDate(dateStr)
-                        setUrlWithoutDomain(url)
-                    },
-                )
-            }
-        }
-
         return chapters
     }
 
-    private fun parseChapterDate(dateStr: String): Long {
-        val date = dateStr.lowercase()
-        if (date.isEmpty()) return 0L
-
-        val now = System.currentTimeMillis()
-
-        if (date.contains("today")) return now
-        if (date.contains("yesterday")) return now - 86_400_000L
-
-        val match = RELATIVE_DATE_REGEX.find(date) ?: return 0L
-
-        val value = match.groupValues[1].toInt()
-        val unit = match.groupValues[2]
-
-        return when (unit) {
-            "minute" -> now - (value * 60_000L)
-            "hour" -> now - (value * 3_600_000L)
-            "day" -> now - (value * 86_400_000L)
-            "week" -> now - (value * 604_800_000L)
-            "month" -> now - (value * 2_592_000_000L)
-            "year" -> now - (value * 31_536_000_000L)
-            else -> 0L
-        }
-    }
-
-    // ============================== Pages & Images ===============================
-
-    @Volatile
-    private var currentReaderToken: String = ""
-
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val chapterUrl = baseUrl + chapter.url
-        val body = client.get(chapterUrl, Fetch.DOCUMENT).body.string()
-
-        val token = READER_TOKEN_REGEX.find(body)?.groupValues?.get(1) ?: ""
-        if (token.isBlank()) throw Exception("Could not find readerToken in chapter page")
-
-        currentReaderToken = token
-
-        val pageCount = PAGE_ORDER_REGEX.findAll(body).count()
-
-        return (0 until pageCount).map { index ->
-            Page(index, url = "$chapterUrl#$index")
+        // Chapters from before the site's move to /read/<title>/<release> are gone: a refresh lists the new ones
+        check(chapter.url.count { it == '/' } == 3) { intl["refresh_chapter_list"] }
+        val (slug, releaseId) = chapter.url.removePrefix("/read/").split('/')
+        var view = readerView(slug, releaseId)
+        // The title was renamed
+        view.slug?.let { view = readerView(it, releaseId) }
+        val pages = view.bootstrap?.pages
+            ?: throw Exception(intl[if (showAdult) "refresh_chapter_list" else "adult_title_hidden"])
+        return pages.mapIndexed { index, page ->
+            Page(index, imageUrl = baseHttpUrl.resolve(page.url).toString())
         }
     }
 
-    override suspend fun getImageUrl(page: Page): String {
-        val chapterUrl = page.url.substringBefore("#")
-        val cid = chapterUrl.toHttpUrl().pathSegments.last()
-        val order = page.index
-        val apiUrl = "$baseUrl/api/chapter/$cid/page/$order"
+    private suspend fun readerView(slug: String, releaseId: String): ReaderDto = rpc("account/readerView", ReleaseInput(slug, releaseId))
 
-        var token = currentReaderToken
-        var attempt = 0
+    private fun interceptPages(chain: Interceptor.Chain): Response {
+        val request = chain.request()
+        if (!request.url.encodedPath.startsWith("/api/media/")) return chain.proceed(request)
 
-        while (attempt < 3) {
-            attempt++
+        // Without a new url the expired one goes out, so the app sees a Cloudflare challenge on it
+        val url = if (request.url.isExpired) signedPage(chain, request.url) ?: request.url else request.url
+        val page = request.newBuilder().url(url).build()
+        val response = chain.proceed(page)
+        if (response.code != 404) return response
+        // The site's reader asks once more for a page that isn't found, and often gets it
+        response.close()
+        return chain.proceed(page)
+    }
 
-            apiLock.withLock {
-                val rateLimitDelay = preferences.getString(PREF_RATE_LIMIT_KEY, "2000")?.toLongOrNull() ?: 2000L
-                val now = System.currentTimeMillis()
-                val waitTime = (rateLimitDelay - (now - lastRequestTime)).coerceAtLeast(0L)
-                // Using rateLimit from keiyoushi.network.rateLimit was too aggressive, leading to 429 errors when it was fine after the rest of the images loaded
-                // Note: Error 429 lasts for approximately 15-30 minutes. Had to jump between many VPN servers to reach this conclusion
-                if (waitTime > 0) delay(waitTime)
-                lastRequestTime = System.currentTimeMillis()
-            }
+    // Page urls are signed for up to half an hour ("e"), while the app keeps a chapter's page list for longer
+    private val HttpUrl.isExpired get() = queryParameter("e")!!.toLong() <= Clock.System.now().epochSeconds
 
-            val response = client.get(apiUrl, apiHeaders(token, chapterUrl), Fetch.XHR, ensureSuccess = false)
+    // The last chapter with expired urls: its new ones by page id
+    private var signedPages = emptyMap<String, HttpUrl>()
 
-            // Handle 429 just in case (still holding the lock)
-            if (response.code == 429) {
-                val rateLimitDelay = preferences.getString(PREF_RATE_LIMIT_KEY, "2000")?.toLongOrNull() ?: 2000L
-                val retryAfter = response.header("retry-after")?.toLongOrNull()?.times(1000L) ?: rateLimitDelay
-                response.close()
-                apiLock.withLock {
-                    delay(retryAfter)
-                    lastRequestTime = System.currentTimeMillis()
-                }
-                continue
-            }
+    @Synchronized
+    private fun signedPage(chain: Interceptor.Chain, expired: HttpUrl): HttpUrl? {
+        val assetId = expired.pathSegments.last()
+        signedPages[assetId]?.takeUnless { it.isExpired }?.let { return it }
 
-            // Update token globally if the server provides a new one
-            response.header("x-reader-token-next")?.takeIf { it.isNotBlank() }?.let {
-                currentReaderToken = it
-            }
-
-            val dto = response.parseAs<PageApiResponse>()
-
-            if (dto.url != null) {
-                return dto.url
-            }
-
-            if (!response.isSuccessful || dto.message?.contains("expired", ignoreCase = true) == true) {
-                val refreshBody = client.get(chapterUrl, Fetch.DOCUMENT).body.string()
-                val newToken = READER_TOKEN_REGEX.find(refreshBody)?.groupValues?.get(1)
-
-                if (newToken.isNullOrBlank()) {
-                    throw Exception("Failed to refresh reader token (HTTP ${response.code})")
-                }
-
-                token = newToken
-                currentReaderToken = newToken
-                continue
-            }
-
-            throw Exception("API Error: ${dto.message}")
+        val releaseId = expired.queryParameter("r")!!
+        val request = Request.Builder()
+            .url("$baseUrl/api/rpc/reader/bootstrap")
+            .headers(headers)
+            .post(RpcBody(BootstrapInput(releaseId)).toJsonRequestBody())
+            .fetch(Fetch.XHR)
+            .build()
+        signedPages = chain.proceed(request).use { response ->
+            if (!response.isSuccessful) return null
+            response.parseAs<RpcBody<BootstrapDto>>().json.pages.associate { it.assetId to baseHttpUrl.resolve(it.url)!! }
         }
-
-        throw Exception("Failed to fetch image after 3 retries.")
+        return signedPages[assetId]
     }
 
-    override fun getImageRequest(page: Page): Request {
-        val referer = page.url.substringBeforeLast("#")
-        return GET(page.imageUrl!!, headersBuilder().set("Referer", referer).build())
+    override fun getFilterList(data: JsonElement?): FilterList = getFilters(defaultRatings)
+
+    override val supportsRelatedMangas get() = true
+
+    override suspend fun getRelatedMangaList(manga: SManga): List<SManga> {
+        val title: TitleDto = rpc("account/titleView", TitleInput(titleSlug(manga), tab = "related"))
+        return (title.model.detail.relations + title.model.related?.items.orEmpty())
+            // Relations come without a rating
+            .filter { it.slug != title.slug && (showAdult || it.contentRating in NON_ADULT_RATINGS) }
+            .map { it.toSManga(baseHttpUrl) }
+            .distinctBy { it.url }
     }
 
-    // ================================== Helpers ===================================
-
-    private fun apiHeaders(token: String, referer: String) = headersBuilder()
-        .set("X-Reader-Token", token)
-        .set("Referer", referer)
-        .build()
-
-    private fun Document.extractLivewireState(componentName: String): LivewireState? {
-        val token = selectFirst("meta[name=csrf-token]")?.attr("content")?.takeIf { it.isNotBlank() }
-            ?: selectFirst("input[name=_token]")?.attr("value")?.takeIf { it.isNotBlank() }
-            ?: return null
-
-        for (el in select("*")) {
-            val snapshotAttr = el.attributes().firstOrNull { it.key.endsWith("snapshot") }
-            if (snapshotAttr != null) {
-                val snapshot = snapshotAttr.value
-                if (snapshot.contains(componentName)) {
-                    return LivewireState(snapshot = snapshot, token = token)
-                }
-            }
-        }
-        return null
+    private suspend fun titleSlug(manga: SManga): String {
+        if (manga.url.startsWith("/title/")) return manga.url.substringAfter("/title/")
+        // Entries saved from the previous site are under /manga/<old slug>, which redirects to the title's new slug
+        val response = client.newBuilder().followRedirects(false).build()
+            .head(getMangaUrl(manga), ensureSuccess = false)
+        val location = response.use { it.header("Location") ?: throw HttpException(it.code) }
+        return baseHttpUrl.resolve(location)!!.pathSegments[1]
     }
-
-    override fun getMangaUrl(manga: SManga): String {
-        val slug = manga.memo["slug"]?.string ?: manga.url.substringAfterLast("/")
-        return "$baseUrl/manga/$slug"
-    }
-
-    override fun getChapterUrl(chapter: SChapter): String = baseUrl + chapter.url
-
-    override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
-        val pathSegments = url.pathSegments.filter { it.isNotBlank() }
-        val mangaUrl = when {
-            pathSegments.firstOrNull()?.equals("manga", true) == true && pathSegments.size >= 2 -> {
-                "${url.scheme}://${url.host}/manga/${pathSegments[1]}"
-            }
-            pathSegments.firstOrNull()?.equals("read", true) == true -> {
-                val doc = client.get(url.toString(), Fetch.DOCUMENT).asJsoup()
-                doc.selectFirst("a[href*=\"/manga/\"]")?.absUrl("href") ?: return null
-            }
-            else -> return null
-        }
-
-        val doc = client.get(mangaUrl, Fetch.DOCUMENT).asJsoup()
-        return mangaDetailsParse(doc).apply {
-            setUrlWithoutDomain(mangaUrl)
-        }
-    }
-
-    class LivewireState(val snapshot: String, val token: String)
-
-    private fun excludedGenresPref(): Set<String> {
-        val showNsfw = preferences.getBoolean(PREF_NSFW_KEY, false)
-        return if (showNsfw) {
-            preferences.getStringSet(PREF_EXCLUDE_GENRE_ADULT, emptySet())!!
-        } else {
-            preferences.getStringSet(PREF_EXCLUDE_GENRE, emptySet())!!
-        }
-    }
-
-    private fun typePref(): String = preferences.getString(PREF_TYPE_KEY, "")!!
-    private fun statusPref(): String = preferences.getString(PREF_STATUS_KEY, "")!!
-
-    // =============================== Preferences =================================
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
-        val showNsfw = preferences.getBoolean(PREF_NSFW_KEY, false)
+        SwitchPreferenceCompat(screen.context).apply {
+            key = SHOW_ADULT_PREF
+            title = intl["pref_show_adult_title"]
+            summary = intl["pref_show_adult_summary"]
+            setDefaultValue(true)
+        }.let(screen::addPreference)
+    }
 
-        val genreNames = genreList.map { it.first }.toTypedArray()
-        val genreIds = genreList.map { it.second }.toTypedArray()
+    private val showAdult get() = preferences.getBoolean(SHOW_ADULT_PREF, true)
 
-        val nsfwPref = SwitchPreferenceCompat(screen.context).apply {
-            key = PREF_NSFW_KEY
-            title = "Show NSFW / 18+ Content"
-            summary = "Shows manga marked as 18+. Otherwise, they are hidden from lists."
-            setDefaultValue(false)
-        }
-        screen.addPreference(nsfwPref)
+    private suspend inline fun <reified I, reified O> rpc(method: String, input: I): O {
+        if (showAdult) confirmAge()
+        return client.post("$baseUrl/api/rpc/$method", Fetch.XHR, RpcBody(input).toJsonRequestBody())
+            .parseAs<RpcBody<O>>().json
+    }
 
-        val typePref = ListPreference(screen.context).apply {
-            key = PREF_TYPE_KEY
-            title = "Type Filter"
-            entries = arrayOf("All", "Manga", "Manhwa", "Manhua", "Novel", "One-Shot", "Doujinshi")
-            entryValues = arrayOf("", "MANGA", "MANHWA", "MANHUA", "NOVEL", "ONE-SHOT", "DOUJINSHI")
-            setDefaultValue("")
-            summary = "Applies to Popular & Latest"
-        }
-        screen.addPreference(typePref)
-
-        val statusPref = ListPreference(screen.context).apply {
-            key = PREF_STATUS_KEY
-            title = "Status Filter"
-            entries = arrayOf("All", "Ongoing", "Completed", "Hiatus", "Releasing")
-            entryValues = arrayOf("", "ongoing", "completed", "hiatus", "releasing")
-            setDefaultValue("")
-            summary = "Applies to Popular & Latest"
-        }
-        screen.addPreference(statusPref)
-
-        val normalGenrePref = MultiSelectListPreference(screen.context).apply {
-            key = PREF_EXCLUDE_GENRE
-            title = "Genre Blacklist"
-            summary = "Exclude genres when browsing without 18+ content."
-            entries = genreNames
-            entryValues = genreIds
-            setDefaultValue(emptySet<String>())
-            setEnabled(!showNsfw)
-        }
-        screen.addPreference(normalGenrePref)
-
-        val adultGenrePref = MultiSelectListPreference(screen.context).apply {
-            key = PREF_EXCLUDE_GENRE_ADULT
-            title = "Genre Blacklist (Adult)"
-            summary = "Exclude genres when browsing with 18+ content."
-            entries = genreNames
-            entryValues = genreIds
-            setDefaultValue(emptySet<String>())
-            setEnabled(showNsfw)
-        }
-        screen.addPreference(adultGenrePref)
-
-        nsfwPref.setOnPreferenceChangeListener { _, newValue ->
-            val enabled = newValue as Boolean
-            normalGenrePref.setEnabled(!enabled)
-            adultGenrePref.setEnabled(enabled)
-            true
-        }
-
-        val rateLimitPref = ListPreference(screen.context).apply {
-            key = PREF_RATE_LIMIT_KEY
-            title = "Image Requests Limit"
-            entries = arrayOf("1 image per 1.50 seconds", "1 image per 1.75 seconds", "1 image per 2.00 seconds", "1 image per 2.25 seconds", "1 image per 2.50 seconds")
-            entryValues = arrayOf("1500", "1750", "2000", "2250", "2500")
-            setDefaultValue("2000")
-            summary = "%s\nWarning: Lowering this might cause 429 errors."
-        }
-        screen.addPreference(rateLimitPref)
+    // The statement the site asks guests for before showing titles rated for adults; it keeps it in a cookie for 180 days
+    private suspend fun confirmAge() {
+        if (client.cookieJar.loadForRequest(baseHttpUrl).any { it.name == AGE_COOKIE }) return
+        val form = FormBody.Builder()
+            .add("action", "confirm")
+            .add("next", "/")
+            .build()
+        client.newBuilder().followRedirects(false).build()
+            .post("$baseUrl/api/age-confirmation", Fetch.DOCUMENT, form, ensureSuccess = false)
+            .close()
     }
 
     companion object {
-        private const val PREF_NSFW_KEY = "pref_nsfw"
-        private const val PREF_TYPE_KEY = "pref_type"
-        private const val PREF_STATUS_KEY = "pref_status"
-        private const val PREF_EXCLUDE_GENRE = "pref_exclude_genre"
-        private const val PREF_EXCLUDE_GENRE_ADULT = "pref_exclude_genre_adult"
-        private const val PREF_RATE_LIMIT_KEY = "pref_rate_limit"
-
-        private val READER_TOKEN_REGEX = Regex("""readerToken["']?\s*:\s*["']([^"']+)["']""")
-        private val PAGE_ORDER_REGEX = Regex("""["']?order["']?\s*:\s*(\d+)""")
-        private val CHAPTER_NUMBER_REGEX = Regex("""Chapter\s+([\d.]+)""")
-        private val RELATIVE_DATE_REGEX = Regex("(\\d+)\\s+(minute|hour|day|week|month|year)s?\\s+ago")
-        private val ORIGIN_REGEX = Regex("(Japanese|Korean|Chinese|English)", RegexOption.IGNORE_CASE)
-        private val YEAR_REGEX = Regex("^\\d{4}$")
-        private val RATING_REGEX = Regex("(\\d)\\.0(?=[/ ])")
-        private val INTERPUNCT_REGEX = Regex("\\s*·\\s*")
+        private const val PAGE_SIZE = 42
+        private const val AGE_COOKIE = "__Host-onisaga.age_confirmed"
+        private const val SHOW_ADULT_PREF = "show_adult"
+        private val NON_ADULT_RATINGS = listOf("safe", "suggestive")
     }
 }

@@ -6,15 +6,19 @@ plugins {
 
 keiyoushi {
     name = "BlackToon"
-    versionCode = 2
+    versionCode = 4
     contentWarning = ContentWarning.MIXED
-    libVersion = "1.6"
 
     source {
         name = "블랙툰"
         lang = "ko"
         baseUrl {
-            custom("https://blacktoon426.com")
+            custom("https://001.blacktoon573.com")
         }
+    }
+
+    deeplink {
+        path("/webtoon/..*")
+        path("/webtoons/..*")
     }
 }

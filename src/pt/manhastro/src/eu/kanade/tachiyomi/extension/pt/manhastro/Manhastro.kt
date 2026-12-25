@@ -4,22 +4,20 @@ import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.firstInstance
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.tryParseDateTime
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -47,7 +45,7 @@ abstract class Manhastro :
 
     // ============================== Popular ==============================
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
         val result = client.get("$apiUrl/rank/diario", Fetch.XHR)
             .parseAs<ApiResponse<List<MangaDto>>>(transform = ::cleanJsonResponse)
 
@@ -56,7 +54,7 @@ abstract class Manhastro :
 
     // ============================== Latest ==============================
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage {
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
         val result = client.get("$apiUrl/lancamentos", Fetch.XHR)
             .parseAs<ApiResponse<List<MangaDto>>>(transform = ::cleanJsonResponse)
 
@@ -90,29 +88,27 @@ abstract class Manhastro :
 
     // ============================== Details ==============================
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
+    ): SMangaUpdate {
         val mangaId = manga.url.substringAfterLast("/")
 
-        val details = async {
-            if (fetchDetails) {
-                client.get("$apiUrl/dados?manga_id=$mangaId", Fetch.XHR)
-                    .parseAs<ApiResponse<List<MangaDto>>>(transform = ::cleanJsonResponse)
-                    .data.firstOrNull()?.toSManga()
-                    ?: throw Exception("Manga not found")
-            } else {
-                manga
-            }
-        }
-        val chapterList = async {
-            if (fetchChapters) fetchChapterList(mangaId) else chapters
-        }
-
-        SMangaUpdate(details.await(), chapterList.await())
+        return SMangaUpdate(
+            manga = {
+                if (fetchDetails) {
+                    client.get("$apiUrl/dados?manga_id=$mangaId", Fetch.XHR)
+                        .parseAs<ApiResponse<List<MangaDto>>>(transform = ::cleanJsonResponse)
+                        .data.firstOrNull()?.toSManga()
+                        ?: throw Exception("Manga not found")
+                } else {
+                    manga
+                }
+            },
+            chapters = { if (fetchChapters) fetchChapterList(mangaId) else chapters },
+        )
     }
 
     // ============================== Chapters ==============================
@@ -125,10 +121,10 @@ abstract class Manhastro :
             SChapter.create().apply {
                 url = "/capitulo/${chapter.capituloId}"
                 name = chapter.capituloNome
-                chapter_number = extractChapterNumber(chapter.capituloNome)
-                date_upload = DATE_FORMAT.tryParseDateTime(chapter.capituloData)
+                chapterNumber = extractChapterNumber(chapter.capituloNome)
+                dateUpload = DATE_FORMAT.tryParseDateTime(chapter.capituloData)
             }
-        }.sortedByDescending { it.chapter_number }
+        }.sortedByDescending { it.chapterNumber }
     }
 
     private fun extractChapterNumber(name: String): Float {
@@ -177,12 +173,12 @@ abstract class Manhastro :
             displayTitle
         }
         description = displayDescription
-        genre = generos.joinToString()
-        thumbnail_url = thumbnailUrl
+        genres = generos
+        thumbnailUrl = this@toSManga.thumbnailUrl
         status = when (this@toSManga.status) {
-            "on-going" -> SManga.ONGOING
-            "end" -> SManga.COMPLETED
-            else -> SManga.UNKNOWN
+            "on-going" -> SManga.Status.ONGOING
+            "end" -> SManga.Status.COMPLETED
+            else -> SManga.Status.UNKNOWN
         }
     }
 

@@ -6,12 +6,18 @@ plugins {
 
 keiyoushi {
     name = "OkuToon"
-    versionCode = 2
+    versionCode = 5
     contentWarning = ContentWarning.MIXED
-    libVersion = "1.6"
 
     source {
         lang = "tr"
-        baseUrl = "https://okutoon.com"
+        baseUrl = "https://okutoon.net"
+    }
+
+    deeplink {
+        host("okutoon.net")
+        host("www.okutoon.net")
+        host("okutoon.com")
+        path("/..*")
     }
 }

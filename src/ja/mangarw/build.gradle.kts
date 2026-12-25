@@ -6,9 +6,8 @@ plugins {
 
 keiyoushi {
     name = "Manga Rw"
-    versionCode = 2
-    contentWarning = ContentWarning.SAFE
-    libVersion = "1.6"
+    versionCode = 4
+    contentWarning = ContentWarning.MIXED
 
     source {
         lang = "ja"

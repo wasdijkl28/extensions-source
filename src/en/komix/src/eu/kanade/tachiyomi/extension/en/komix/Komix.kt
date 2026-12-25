@@ -1,20 +1,18 @@
 package eu.kanade.tachiyomi.extension.en.komix
 
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
-import keiyoushi.utils.extractNextJs
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonElement
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonObject
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 
@@ -23,9 +21,9 @@ abstract class Komix : KeiSource() {
 
     override val supportsFilterFetching = true
 
-    override suspend fun getPopularManga(page: Int): MangasPage = getSearchMangaList(page, "", FilterList(SortFilter()))
+    override suspend fun getPopularMangaList(page: Int): MangasPage = getSearchMangaList(page, "", FilterList(SortFilter()))
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = getSearchMangaList(page, "", FilterList(SortFilter("date")))
+    override suspend fun getLatestMangaList(page: Int): MangasPage = getSearchMangaList(page, "", FilterList(SortFilter("date")))
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val url = "$baseUrl/api/page-data/browse".toHttpUrl().newBuilder().apply {
@@ -52,35 +50,35 @@ abstract class Komix : KeiSource() {
             chapters = emptyList(),
             fetchDetails = true,
             fetchChapters = false,
-        ).manga
+        ).manga()
     }
 
     override fun getMangaUrl(manga: SManga): String = "$baseUrl/title/${manga.url}"
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
         val mangaPage = client.get("$baseUrl/api/page-data/title/${manga.url}", Fetch.XHR).parseAs<MangaPageDto>()
-        val synopsis = mangaPage.jsonLd
-            ?.parseAs<LdJsonDto>()
-            ?.graph
-            ?.firstOrNull { it.type == "Book" }
-            ?.description
         val baseHttpUrl = baseUrl.toHttpUrl()
 
         return SMangaUpdate(
-            mangaPage.manga.toSManga(baseHttpUrl, synopsis),
-            mangaPage.chapters.map { it.toSChapter(baseHttpUrl, mangaPage.manga.slug) },
+            mangaPage.manga.toSManga(baseHttpUrl),
+            mangaPage.chapters.map { it.toSChapter(baseHttpUrl, mangaPage.manga.slug) }.reversed(),
         )
     }
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val reader = client.get(getChapterUrl(chapter), Fetch.XHR).extractNextJs<ReaderPropsDto> {
-            it is JsonObject && it["chapter"] is JsonObject && "manga" in it
-        }!!
+        // chapter.url is /title/<slug>/chapter/<number>?group=<group>
+        val chapterUrl = getChapterUrl(chapter).toHttpUrl()
+        val url = "$baseUrl/api/page-data/chapter".toHttpUrl().newBuilder()
+            .addPathSegment(chapterUrl.pathSegments[1])
+            .addPathSegment(chapterUrl.pathSegments[3])
+            .encodedQuery(chapterUrl.encodedQuery)
+            .build()
+        val reader = client.get(url, Fetch.XHR).parseAs<ReaderPropsDto>()
 
         return reader.chapter.pages.mapIndexed { index, page ->
             val imageUrl = "$baseUrl/api/images".toHttpUrl().newBuilder()

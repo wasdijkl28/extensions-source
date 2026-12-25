@@ -3,6 +3,8 @@ package keiyoushi.utils
 import android.annotation.SuppressLint
 import android.content.res.Resources
 import android.graphics.Bitmap
+import android.graphics.Point
+import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -23,17 +25,19 @@ import keiyoushi.network.fetch
 import keiyoushi.webview.internal.WebViewGlueBridge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Headers.Companion.toHeaders
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -47,7 +51,11 @@ import kotlin.properties.ReadWriteProperty
 import kotlin.reflect.KProperty
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
+import kotlin.uuid.Uuid
 
 /** Thrown when the WebView's render process crashes or is killed mid-run. */
 class RenderProcessGoneException internal constructor(
@@ -76,6 +84,7 @@ enum class InjectionEvent(internal val value: Int) {
 
 /** Handle for removing an injected document script. */
 fun interface ScriptHandle {
+    /** Stops injecting the script into later documents; documents already loaded keep it. */
     fun remove()
 }
 
@@ -108,8 +117,8 @@ interface WebMessageReplyProxy {
  * DSL for configuring and driving a single [runWebView] run.
  *
  * Threading: page/navigation hooks, [poll] and [webMessageBridge] handlers run on the main
- * thread; [interceptRequest] and [jsBridge] handlers (and [webMessageBridge] handlers on the
- * pre-Chromium 116 fallback) run on WebView background threads. An exception thrown from any
+ * thread; [interceptRequest] handlers (and [webMessageBridge] handlers on the pre-Chromium 116
+ * fallback) run on WebView background threads. An exception thrown from any
  * callback fails the run via [reject].
  */
 @SuppressLint("SetJavaScriptEnabled")
@@ -127,6 +136,30 @@ class WebViewScope<T> internal constructor(
 
     @Volatile
     internal var interceptHook: ((WebResourceRequest) -> WebResourceResponse?)? = null
+
+    // Shown by showToUser, dismissed when the run ends; main thread only
+    internal var overlay: CaptchaOverlayDialog? = null
+
+    // The host of the page last started, for showToUser's cooldown after the user dismisses it
+    @Volatile
+    internal var pageHost: String? = null
+
+    // Counts showToUser and hideFromUser calls, so an area measured for an earlier call isn't shown; main thread only
+    private var overlayCall = 0
+
+    // The main frame's page in a world of its own, where showToUser measures out of the page's sight; main thread only
+    private var measuringFrame: WebMessageReplyProxy? = null
+
+    internal fun setUpMeasuring() {
+        if (!WebViewGlueBridge.isFeatureSupported("JS_INJECTION_IN_FRAME_AND_WORLD")) return
+        // A letter first, as both are JavaScript names
+        val world = "m" + Uuid.random().toHexString()
+        val bridge = "m" + Uuid.random().toHexString()
+        webMessageBridge(bridge, worldName = world) { _, frame ->
+            if (frame.isMainFrame == true) measuringFrame = frame
+        }
+        addJavaScriptOnEvent("$bridge.postMessage('')", worldName = world)
+    }
 
     @Volatile
     internal var destroyed = false
@@ -147,11 +180,23 @@ class WebViewScope<T> internal constructor(
         deferred.completeExceptionally(error)
     }
 
+    /** `WebSettings.javaScriptEnabled`; `true` by default. */
     var javaScriptEnabled: Boolean by setting({ javaScriptEnabled }, { javaScriptEnabled = it })
+
+    /** `WebSettings.domStorageEnabled` (`localStorage`, `sessionStorage`); `true` by default. */
     var domStorageEnabled: Boolean by setting({ domStorageEnabled }, { domStorageEnabled = it })
+
+    /** `WebSettings.blockNetworkImage`: skips loading images over the network; `false` by default. */
     var blockImages: Boolean by setting({ blockNetworkImage }, { blockNetworkImage = it })
+
+    /** `WebSettings.useWideViewPort`; `false` by default. */
     var useWideViewPort: Boolean by setting({ useWideViewPort }, { useWideViewPort = it })
+
+    /** `WebSettings.loadWithOverviewMode`; `false` by default. */
     var loadWithOverviewMode: Boolean by setting({ loadWithOverviewMode }, { loadWithOverviewMode = it })
+
+    /** `WebSettings.mixedContentMode`; `WebSettings.MIXED_CONTENT_ALWAYS_ALLOW` by default. */
+    var mixedContentMode: Int by setting({ mixedContentMode }, { mixedContentMode = it })
 
     /**
      * Sets the user agent string and spoofs matching `Sec-CH-UA` client hints.
@@ -173,9 +218,18 @@ class WebViewScope<T> internal constructor(
      * origin, WebView sends both, comma-separated.
      *
      * The header is set on the WebView's profile, so it stays for every WebView of the app until the app is closed.
-     * Requires **Chromium 142+** (`CUSTOM_REQUEST_HEADERS`). Returns false if unsupported.
+     * Requires **Chromium 142+** (`CUSTOM_REQUEST_HEADERS`, see [originMatchedHeaderSupported]). On older WebView
+     * versions it immediately fails ([reject]s). Check [originMatchedHeaderSupported] first where the run can go on
+     * without the header.
      */
-    fun setOriginMatchedHeader(name: String, value: String, allowedOriginRules: Set<String>): Boolean = WebViewGlueBridge.setOriginMatchedHeader(webView, name, value, allowedOriginRules)
+    fun setOriginMatchedHeader(name: String, value: String, allowedOriginRules: Set<String>) {
+        if (WebViewGlueBridge.setOriginMatchedHeader(webView, name, value, allowedOriginRules)) return
+        reject(UnsupportedOperationException("CUSTOM_REQUEST_HEADERS is not supported on this WebView (requires Chromium 142+)"))
+    }
+
+    /** Whether [setOriginMatchedHeader] is supported on this WebView. */
+    val originMatchedHeaderSupported: Boolean
+        get() = WebViewGlueBridge.isOriginMatchedHeaderSupported()
 
     /** Runs [block] on every navigation start. */
     fun onPageStarted(block: (url: String) -> Unit) {
@@ -233,8 +287,9 @@ class WebViewScope<T> internal constructor(
      * Sends one of the WebView's GETs through [client] instead and hands the response to the WebView; call it from
      * [interceptRequest]. The request has the headers WebView passes to [interceptRequest] (WebView adds its own
      * `X-Requested-With` later, so it isn't among them) and the [Fetch] of what it loads, both open to change in
-     * [edit], e.g. `.fetch(Fetch.SCRIPT)` for a script without a `.js` name. [client], a KeiSource client, adds the
-     * browser headers WebView would (`Sec-Fetch-*`, `Accept-Language`, `Priority`) and shares WebView's cookies.
+     * [edit], e.g. `.fetch(Fetch.SCRIPT)` for a script without a `.js` name. A KeiSource [client] adds the browser
+     * headers WebView would (`Sec-Fetch-*`, `Accept-Language`, `Priority`) and shares WebView's cookies; any other
+     * client sends only WebView's headers.
      *
      * Returns null for what it leaves to the WebView: other methods, frames other than the page, stylesheets and
      * fonts. A redirected page is loaded at its new address. The page fails the run when it can't be loaded or comes
@@ -327,31 +382,58 @@ class WebViewScope<T> internal constructor(
     }
 
     /**
-     * Exposes `window.$name.post(message)` to the page, invoking [handler] with the message.
-     * Must be called before [loadUrl]/[loadData]; interfaces added afterward are not visible
-     * to the already-loaded page.
+     * Shows the run's WebView to the user over the app, for a check that wants a tap, such as a Turnstile checkbox;
+     * [hideFromUser] hides it again, and the run's end does too. With an [area], a CSS selector, only the first element
+     * it matches is shown, scrolled into view, e.g. [TURNSTILE_AREA] for a Turnstile widget; the whole page shows while
+     * it matches nothing. Calling it again while shown measures the area again. The area is measured where the page's own
+     * scripts can't see it, which needs Chromium 146+; before that the whole page shows.
+     *
+     * Show it once the check hasn't passed by itself for a few seconds: most pass without a tap. The run's timeout
+     * waits while it's shown and the user is in the app, for at most three minutes after it was first shown. The run
+     * fails with "Captcha cancelled" when the user dismisses it, and for a few minutes after, showing the same site's
+     * page again returns false. When the app's screen goes away, such as on a rotation, it is hidden until the next call.
+     * Returns false, leaving the WebView hidden, when the app isn't in the foreground. Call it on the main thread, where
+     * [poll] and [onPageFinished] run.
      */
-    @Deprecated(
-        message = "Use webMessageBridge instead for asynchronous, origin-scoped messaging. " +
-            "Note that JavaScript calls window.<name>.postMessage() instead of .post(), " +
-            "and the handler runs on the main thread instead of a background thread.",
-    )
-    fun jsBridge(name: String, handler: (String) -> Unit) {
-        check(bridgeNames.add(name)) { "Bridge '$name' has already been registered on this WebView" }
-        webView.addJavascriptInterface(
-            object {
-                @JavascriptInterface
-                fun post(message: String) {
-                    if (destroyed) return
-                    try {
-                        handler(message)
-                    } catch (t: Throwable) {
-                        reject(t)
-                    }
-                }
-            },
-            name,
-        )
+    fun showToUser(area: String? = null): Boolean {
+        check(Looper.myLooper() == Looper.getMainLooper()) { "showToUser must be called on the main thread" }
+        if (destroyed || deferred.isCompleted || foregroundActivity() == null) return false
+        val host = pageHost
+        if (host != null) {
+            if (dismissedUntil[host]?.hasNotPassedNow() == true) return false
+            dismissedUntil.remove(host)
+        }
+        runOnMain {
+            if (destroyed) return@runOnMain
+            val call = ++overlayCall
+            val dialog = overlay ?: CaptchaOverlayDialog(
+                webView = webView,
+                transparent = false,
+                onCancel = {
+                    if (host != null) dismissedUntil[host] = TimeSource.Monotonic.markNow() + DISMISSED_COOLDOWN
+                    reject(IOException("Captcha cancelled"))
+                },
+                // Hidden, for a later call to show again
+                onNoActivity = {},
+                onScreenGone = {},
+                onFailure = ::reject,
+            ).also { overlay = it }
+            if (area == null) return@runOnMain dialog.show()
+            val frame = measuringFrame ?: return@runOnMain dialog.show()
+            frame.evaluateJs(measureAreaScript(area)) { json ->
+                if (destroyed || call != overlayCall) return@evaluateJs
+                dialog.show(json?.parseAs<List<Int>?>()?.let { (left, top, right, bottom) -> Rect(left, top, right, bottom) })
+            }
+        }
+        return true
+    }
+
+    /** Hides the WebView [showToUser] showed. */
+    fun hideFromUser() {
+        runOnMain {
+            overlayCall++
+            overlay?.hide()
+        }
     }
 
     /**
@@ -452,15 +534,16 @@ class WebViewScope<T> internal constructor(
     ) = webMessageBridge(name, allowedOriginRules, worldName) { message, _ -> handler(message) }
 
     /**
-     * Injects [script] into matching origins before any document or inline script executes.
+     * Injects [script] into matching origins before any document or inline script executes, e.g. to hook `fetch`,
+     * `XMLHttpRequest` or `WebSocket` before the page's scripts take a reference.
      * Returns a [ScriptHandle] to cancel future injections. Must be called before
      * [loadUrl]/[loadData]; it only applies to later navigations. Invalid [allowedOriginRules]
      * entries (e.g. missing scheme) are rejected with [IllegalArgumentException], failing the run.
      *
      * Requires **Chromium 91+** (`DOCUMENT_START_SCRIPT`) for native pre-execution injection.
      * On older engines (< Chromium 91), falls back to [onPageStarted] evaluation with debug
-     * logging under tag `"KeiyoushiWebView"`. The fallback only reaches the main frame and
-     * runs asynchronously, so page scripts (including inline ones) may already have run.
+     * logging under tag `"KeiyoushiWebView"`. The fallback only reaches the main frame, ignores
+     * [allowedOriginRules] and runs asynchronously, so page scripts (including inline ones) may already have run.
      */
     fun injectAtDocumentStart(
         script: String,
@@ -555,6 +638,7 @@ class WebViewScope<T> internal constructor(
         }
     }
 
+    /** Stops the current page load. Skipped once the run has ended. */
     fun stopLoading() {
         runOnMain {
             if (!destroyed) {
@@ -615,6 +699,7 @@ private class ScopeWebViewClient(
 
     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
         if (scope.destroyed || url in scope.refreshPages) return
+        url?.toHttpUrlOrNull()?.host?.let { scope.pageHost = it }
         scope.pageStartedHooks.forEach { it(url.orEmpty()) }
     }
 
@@ -678,20 +763,52 @@ private fun setupWebView(webView: WebView) {
         blockNetworkImage = false
         useWideViewPort = false
         loadWithOverviewMode = false
+        mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
     }
 
     WebViewGlueBridge.setAudioMuted(webView, true)
 
+    layOutOffscreen(webView)
+}
+
+/** The size a run's WebView has while it isn't shown: the screen's. */
+internal fun offscreenSize(): Point = Resources.getSystem().displayMetrics.let { Point(it.widthPixels, it.heightPixels) }
+
+/** Gives [webView] its [offscreenSize], as no window lays it out. */
+internal fun layOutOffscreen(webView: WebView) {
     runCatching {
-        val metrics = Resources.getSystem().displayMetrics
-        webView.layoutParams = ViewGroup.LayoutParams(metrics.widthPixels, metrics.heightPixels)
+        val size = offscreenSize()
+        webView.layoutParams = ViewGroup.LayoutParams(size.x, size.y)
         webView.measure(
-            View.MeasureSpec.makeMeasureSpec(metrics.widthPixels, View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(metrics.heightPixels, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(size.x, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(size.y, View.MeasureSpec.EXACTLY),
         )
-        webView.layout(0, 0, metrics.widthPixels, metrics.heightPixels)
+        webView.layout(0, 0, size.x, size.y)
     }
 }
+
+// Scrolls the first element [selector] matches to the middle and returns its edges in device pixels, or null. A
+// Turnstile widget's frame can sit in a closed shadow root inside a larger container, so its area is the widget's own
+// size (300x65 px, 150x140 px when compact) at the container's top left; a container that aligns it otherwise shows whole.
+private fun measureAreaScript(selector: String) = """
+    (() => {
+        const area = document.querySelector(${selector.toJsonString()});
+        if (!area) return null;
+        area.scrollIntoView({ block: 'center', behavior: 'instant' });
+        const box = area.getBoundingClientRect();
+        let right = box.right;
+        let bottom = box.bottom;
+        const style = getComputedStyle(area);
+        const centred = ['center', 'flex-end', 'end', 'right'].includes(style.justifyContent);
+        const leftAligned = ['start', 'left'].includes(style.textAlign) && !centred;
+        if (leftAligned && area.querySelector(':scope > input[name="cf-turnstile-response"]')) {
+            const compact = box.height > 100;
+            right = Math.min(right, box.left + (compact ? 150 : 300));
+            bottom = Math.min(bottom, box.top + (compact ? 140 : 65));
+        }
+        return [box.left, box.top, right, bottom].map((value) => Math.round(value * devicePixelRatio));
+    })()
+""".trimIndent()
 
 /** The [Fetch] a proxied WebView request goes out as, or null for one proxyRequest leaves to the WebView. */
 internal fun proxyFetch(method: String, path: String, accept: String, isForMainFrame: Boolean): Fetch? {
@@ -711,13 +828,38 @@ private val SCRIPT_EXTENSIONS = listOf(".js", ".mjs")
 
 private val FONT_EXTENSIONS = listOf(".woff2", ".woff", ".ttf", ".otf")
 
+// Until when showToUser stays hidden for each site the user dismissed it on
+private val dismissedUntil = ConcurrentHashMap<String, TimeMark>()
+private val DISMISSED_COOLDOWN = 5.minutes
+
+// How often a run rechecks whether its WebView is shown, and how long after it was first shown the run may last
+private val SHOWN_RECHECK = 1.seconds
+private val SHOWN_TIME_LIMIT = 3.minutes
+
 /**
  * Runs a WebView with [configure], suspending until it calls `resolve`/`reject` or [timeout]
- * elapses. The WebView is torn down whether this returns, throws, or is canceled.
+ * elapses. [timeout] bounds the whole run, a suspending [configure] included, so [configure] must
+ * suspend cancellably. The WebView is torn down whether this returns, throws, or is canceled.
+ *
+ * For a page that needs a real browser (a JS challenge, obfuscated client code, a token in `localStorage`); replaces
+ * creating a `WebView` by hand. [configure] runs on the main thread. Every run's audio is muted on Chromium 122+
+ * (`MUTE_AUDIO`).
+ *
+ * ```kotlin
+ * val html = runWebView<String> {
+ *     onPageFinished {
+ *         evaluateJs("document.documentElement.outerHTML") { resolve(it.parseAs()) }
+ *     }
+ *     loadUrl(url)
+ * }
+ * ```
+ *
+ * @throws WebViewTimeoutException when [timeout] elapses first.
+ * @throws RenderProcessGoneException when the render process crashes or is killed.
  */
 suspend fun <T> runWebView(
     timeout: Duration = 30.seconds,
-    configure: WebViewScope<T>.() -> Unit,
+    configure: suspend WebViewScope<T>.() -> Unit,
 ): T = withContext(Dispatchers.Main) {
     val deferred = CompletableDeferred<T>()
     val webView = WebView(applicationContext)
@@ -725,21 +867,39 @@ suspend fun <T> runWebView(
     val scope = WebViewScope(webView, deferred)
     webView.webViewClient = ScopeWebViewClient(scope)
     webView.webChromeClient = LoggingWebChromeClient()
+    var configuring: Job? = null
     try {
-        try {
-            scope.configure()
-        } catch (t: Throwable) {
-            deferred.completeExceptionally(t)
-        }
-        try {
-            withTimeout(timeout) {
-                deferred.await()
+        scope.setUpMeasuring()
+        configuring = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                scope.configure()
+            } catch (e: CancellationException) {
+                if (!isActive) throw e
+                deferred.completeExceptionally(e)
+            } catch (t: Throwable) {
+                deferred.completeExceptionally(t)
             }
-        } catch (_: TimeoutCancellationException) {
-            throw WebViewTimeoutException(timeout)
         }
+        // The timeout waits while the user sees the WebView, until SHOWN_TIME_LIMIT after it was first shown
+        var deadline = TimeSource.Monotonic.markNow() + timeout
+        var limit: TimeSource.Monotonic.ValueTimeMark? = null
+        var checked = TimeSource.Monotonic.markNow()
+        while (!deferred.isCompleted) {
+            val left = -deadline.elapsedNow()
+            if (!left.isPositive()) throw WebViewTimeoutException(timeout)
+            withTimeoutOrNull(minOf(left, SHOWN_RECHECK)) { deferred.join() }
+            val now = TimeSource.Monotonic.markNow()
+            if (scope.overlay?.isInFront == true) {
+                val end = limit ?: (now + SHOWN_TIME_LIMIT).also { limit = it }
+                deadline = maxOf(deadline, minOf(deadline + (now - checked), end))
+            }
+            checked = now
+        }
+        deferred.await()
     } finally {
+        configuring?.cancel()
         scope.destroyed = true
+        scope.overlay?.dismiss()
         runCatching { (webView.parent as? ViewGroup)?.removeView(webView) }
         webView.stopLoading()
         webView.destroy()
@@ -752,11 +912,15 @@ suspend fun <T> runWebView(
  * [Call.isCanceled] and cancels the run when it flips. Cancellation surfaces as an
  * [IOException] (matching how OkHttp itself reports a canceled call to interceptors)
  * rather than leaking a raw [CancellationException].
+ *
+ * Pass the interceptor's `chain.call()` as [call]. Never call it from a suspend function; use [runWebView].
+ *
+ * @throws IllegalStateException on the main thread.
  */
 fun <T> runWebViewBlocking(
     call: Call,
     timeout: Duration = 30.seconds,
-    configure: WebViewScope<T>.() -> Unit,
+    configure: suspend WebViewScope<T>.() -> Unit,
 ): T {
     check(Looper.myLooper() != Looper.getMainLooper()) {
         "runWebViewBlocking must not be called on the main thread"
@@ -784,8 +948,9 @@ fun <T> runWebViewBlocking(
 }
 
 /**
- * Reads [key] from `localStorage` after loading [url], or null if unset. Loads an empty
- * page with [url] as its origin, so [url] itself is never fetched over the network.
+ * Reads [key] from the `localStorage` of [url]'s origin, or null if unset. Loads an empty
+ * page with [url] as its origin, so [url] itself is never fetched over the network and no site script runs: it reads
+ * only what an earlier visit stored. Throws [WebViewTimeoutException] after 10 seconds.
  */
 suspend fun getLocalStorage(url: String, key: String): String? = runWebView(timeout = 10.seconds) {
     onPageFinished {

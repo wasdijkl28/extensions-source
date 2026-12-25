@@ -1,18 +1,19 @@
 package eu.kanade.tachiyomi.extension.ar.mangatek
 
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.asJsoup
+import keiyoushi.utils.getTurnstileToken
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonRequestBody
 import keiyoushi.utils.toJsonString
@@ -23,9 +24,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
-import okhttp3.Response
 import org.jsoup.nodes.Document
-import org.jsoup.nodes.Element
 
 @Source
 abstract class MangaTek : KeiSource() {
@@ -34,49 +33,31 @@ abstract class MangaTek : KeiSource() {
         rateLimit(3)
     }
 
-    private fun Response.toMangasPage(): MangasPage {
-        val document = this.asJsoup()
-
-        val mangas = document.select(".flex-grow .grid a").map { element ->
-            SManga.create().apply {
-                title = element.selectFirst("h3")!!.attr("title")
-                setUrlWithoutDomain(element.attr("abs:href"))
-                thumbnail_url = element.selectFirst("img")?.imgAttr()
-            }
-        }
-
-        val hasNextPage = document.selectFirst("nav a[aria-disabled=false] .fa-chevron-left") != null
-
-        return MangasPage(mangas, hasNextPage)
+    private suspend fun getMangaList(page: Int, configure: HttpUrl.Builder.() -> Unit = {}): MangasPage {
+        val url = "$API_BASE/api/manga".toHttpUrl().newBuilder()
+            .addQueryParameter("page", page.toString())
+            .apply(configure)
+            .build()
+        return client.get(url, Fetch.XHR).parseAs<ApiResponse<MangaListData>>().data.toMangasPage()
     }
 
     // ============================== Popular ==============================
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
-        val response = client.get("$baseUrl/manga-list?sort=views&page=$page", Fetch.DOCUMENT)
-        return response.toMangasPage()
-    }
+    override suspend fun getPopularMangaList(page: Int): MangasPage = getMangaList(page) { addQueryParameter("sort", "views") }
 
     // ============================== Latest ===============================
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage {
-        val response = client.get("$baseUrl/manga-list?page=$page", Fetch.DOCUMENT)
-        return response.toMangasPage()
-    }
+    override suspend fun getLatestMangaList(page: Int): MangasPage = getMangaList(page)
 
     // ============================== Search ===============================
 
-    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
-        val url = "$baseUrl/manga-list".toHttpUrl().newBuilder().apply {
-            if (query.isNotBlank()) {
-                addQueryParameter("search", query.trim())
-            }
-            addQueryParameter("page", page.toString())
-            filters.filterIsInstance<UrlPartFilter>().forEach {
-                it.addUrlParameter(this)
-            }
-        }.build()
-        return client.get(url, Fetch.DOCUMENT).toMangasPage()
+    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage = getMangaList(page) {
+        if (query.isNotBlank()) {
+            addQueryParameter("search", query.trim())
+        }
+        filters.filterIsInstance<UrlPartFilter>().forEach {
+            it.addUrlParameter(this)
+        }
     }
 
     // ============================== Filters ==============================
@@ -111,22 +92,21 @@ abstract class MangaTek : KeiSource() {
         val manga = SManga.create().apply {
             this.url = "/manga/$slug"
         }
-        return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga
+        return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga()
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val url = getMangaUrl(manga).toHttpUrl()
-        val data: MangaDto = client.get(url, Fetch.DOCUMENT).asJsoup().extractAstroProp("manga")
-        val slug = url.pathSegments[1]
+        val slug = "$baseUrl${manga.url}".toHttpUrl().pathSegments[1]
+        val data = client.get("$API_BASE/api/manga/slug/$slug", Fetch.XHR).parseAs<ApiResponse<MangaData>>().data
 
         return SMangaUpdate(
-            data.manga.toSManga(manga.url),
-            data.manga.chapters.map { it.toSChapter(slug) },
+            data.toSManga(manga.url),
+            data.chapters.asReversed().map { it.toSChapter(slug) },
         )
     }
 
@@ -186,7 +166,7 @@ abstract class MangaTek : KeiSource() {
         val token = props.unlockToken!!
         val proof = OverlayCrypto.proof(readerSeeds(document).proofSalt, token, chapterId)
         val request = PagesRequest(chapterId, props.mangaSlug!!, props.chapterRef!!, token, proof)
-        return client.post(PAGES_API_URL, Fetch.XHR, body = request.toJsonRequestBody())
+        return client.post(PAGES_API_URL, fingerprint.headers, Fetch.XHR, request.toJsonRequestBody())
             .parseAs<PagesResponse>().data.toReaderImages()
     }
 
@@ -197,20 +177,25 @@ abstract class MangaTek : KeiSource() {
         val seeds = readerSeeds(document)
         val proof = OverlayCrypto.proof(seeds.proofSalt, token, chapterId)
         val esid = OverlayCrypto.esid(seeds.readerSeed)
-        val request = UnlockRequest(chapterId, token, proof, esid)
+        val request = UnlockRequest(chapterId, token, proof, esid, fingerprint.fpc)
 
-        var response = client.post(UNLOCK_API_URL, Fetch.XHR, body = request.toJsonRequestBody()).parseAs<UnlockResponse>()
-        val nonce = response.nonce
-        if (response.needsChallenge && nonce != null) {
-            val pow = response.powBits?.let { OverlayCrypto.pow(nonce, it) }
-            val retry = UnlockRequest(chapterId, token, proof, esid, nonce, pow)
-            response = client.post(UNLOCK_API_URL, Fetch.XHR, body = retry.toJsonRequestBody()).parseAs<UnlockResponse>()
+        var response = client.post(UNLOCK_API_URL, fingerprint.headers, Fetch.XHR, request.toJsonRequestBody()).parseAs<UnlockResponse>()
+        if (response.needsChallenge) {
+            val nonce = response.nonce
+            val pow = if (nonce != null) response.powBits?.let { OverlayCrypto.pow(nonce, it) } else null
+            val turnstileToken = if (response.turnstileRequired) getTurnstileToken(document.location(), TURNSTILE_SITE_KEY) else null
+            val retry = UnlockRequest(chapterId, token, proof, esid, fingerprint.fpc, nonce, pow, turnstileToken)
+            response = client.post(UNLOCK_API_URL, fingerprint.headers, Fetch.XHR, retry.toJsonRequestBody()).parseAs<UnlockResponse>()
         }
 
+        check(!response.denied) { "The site refused this chapter's translated text" }
         val overlay = response.overlay ?: return null
         return OverlayCrypto.decryptOverlay(seeds.readerSeed, overlay, response.ks, response.key, token, chapterId)
             ?.parseAs<OverlayData>()
     }
+
+    // Kept for the session, as the site's reader keeps its fingerprint in localStorage
+    private val fingerprint by lazy { Fingerprint(headers) }
 
     @Volatile
     private var cachedSeeds: Pair<String, BundleSeeds.Seeds>? = null
@@ -228,19 +213,11 @@ abstract class MangaTek : KeiSource() {
         return seeds
     }
 
-    private fun Element.imgAttr(): String = when {
-        hasAttr("data-src") -> attr("abs:data-src")
-        hasAttr("data-url") -> attr("abs:data-url")
-        hasAttr("data-zoom-src") -> attr("abs:data-zoom-src")
-        hasAttr("data-lazy-src") -> attr("abs:data-lazy-src")
-        hasAttr("data-cfsrc") -> attr("abs:data-cfsrc")
-        else -> attr("abs:src")
-    }
-
     companion object {
         val PAGE_REGEX = Regex(""".*?\.(webp|png|jpg|jpeg)(?:\?[^#]*)?#\[.*?]""", RegexOption.IGNORE_CASE)
         private const val API_BASE = "https://api.mangatek.com"
         private const val PAGES_API_URL = "$API_BASE/api/reader/pages"
         private const val UNLOCK_API_URL = "$API_BASE/api/reader/unlock"
+        private const val TURNSTILE_SITE_KEY = "0x4AAAAAABegcsrB2MhtDccs"
     }
 }

@@ -6,12 +6,18 @@ plugins {
 
 keiyoushi {
     name = "EShadow"
-    versionCode = 2
+    versionCode = 3
     contentWarning = ContentWarning.SAFE
-    libVersion = "1.6"
 
     source {
-        baseUrl = "https://eshadow.net"
+        baseUrl = "https://shadowss.net"
         lang = "ar"
+    }
+
+    deeplink {
+        host("shadowss.net")
+        host("www.shadowss.net")
+        path("/manga/..*")
+        path("/read/..*")
     }
 }

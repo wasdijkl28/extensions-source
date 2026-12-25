@@ -6,9 +6,8 @@ plugins {
 
 keiyoushi {
     name = "MinoTruyen"
-    versionCode = 8
+    versionCode = 9
     contentWarning = ContentWarning.MIXED
-    libVersion = "1.6"
 
     deeplink {
         path("/.*")

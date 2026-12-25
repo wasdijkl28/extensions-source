@@ -6,15 +6,14 @@ plugins {
 
 keiyoushi {
     name = "GoodToon"
-    versionCode = 3
+    versionCode = 5
     contentWarning = ContentWarning.MIXED
-    libVersion = "1.6"
     theme = "madara"
 
     source {
         lang = "ko"
         baseUrl {
-            custom("https://www.goodtoon008.com")
+            custom("https://www.goodtoon018.com")
         }
     }
 

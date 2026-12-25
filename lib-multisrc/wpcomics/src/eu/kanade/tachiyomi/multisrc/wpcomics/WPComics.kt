@@ -2,15 +2,16 @@ package eu.kanade.tachiyomi.multisrc.wpcomics
 
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.lib.i18n.Intl
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.utils.MarkdownDescription
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonElement
@@ -18,6 +19,7 @@ import keiyoushi.utils.tryParseDate
 import keiyoushi.utils.tryParseDateTime
 import keiyoushi.utils.tryParseZonedDateTime
 import kotlinx.serialization.json.JsonElement
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Response
 import org.jsoup.nodes.Document
@@ -39,7 +41,7 @@ abstract class WPComics : KeiSource() {
     open val intl = Intl(
         language = lang,
         baseLanguage = "en",
-        availableLanguages = setOf("en", "vi", "ja"),
+        availableLanguages = setOf("en", "vi", "ja", "id"),
         classLoader = this::class.java.classLoader!!,
     )
 
@@ -58,7 +60,7 @@ abstract class WPComics : KeiSource() {
 
     open val popularPath = "hot"
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
         val url = "$baseUrl/$popularPath" + if (page > 1) "?page=$page" else ""
         return parseMangaPage(client.get(url, Fetch.DOCUMENT), popularMangaSelector(), ::popularMangaFromElement)
     }
@@ -70,14 +72,14 @@ abstract class WPComics : KeiSource() {
             title = it.text()
             setUrlWithoutDomain(it.attr("abs:href"))
         }
-        thumbnail_url = imageOrNull(element.select("div.image:first-of-type img").first()!!)
+        thumbnailUrl = imageOrNull(element.select("div.image:first-of-type img").first()!!)
     }
 
     protected open fun popularMangaNextPageSelector() = "a.next-page, a[rel=next]"
 
     // ============================== Latest ======================================
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage {
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
         val url = baseUrl + if (page > 1) "?page=$page" else ""
         return parseMangaPage(client.get(url, Fetch.DOCUMENT), latestUpdatesSelector(), ::latestUpdatesFromElement)
     }
@@ -97,12 +99,12 @@ abstract class WPComics : KeiSource() {
                 when (filter) {
                     is GenreFilter -> filter.toUriPart()?.let { addPathSegment(it) }
                     is StatusFilter -> filter.toUriPart()?.let { addQueryParameter("status", it) }
+                    is SortFilter -> filter.toUriPart()?.let { addQueryParameter("sort", it) }
                     else -> {}
                 }
             }
             addQueryParameter(queryParam, query)
             addQueryParameter("page", page.toString())
-            addQueryParameter("sort", "0")
         }.build()
 
         return parseMangaPage(client.get(url, Fetch.DOCUMENT), searchMangaSelector(), ::searchMangaFromElement)
@@ -115,59 +117,103 @@ abstract class WPComics : KeiSource() {
             title = it.text()
             setUrlWithoutDomain(it.attr("abs:href"))
         }
-        thumbnail_url = imageOrNull(element.select("div.image a img").first()!!)
+        thumbnailUrl = imageOrNull(element.select("div.image a img").first()!!)
+    }
+
+    protected open val mangaUrlDirectory: String? = null
+
+    protected open fun isSiteHost(host: String): Boolean {
+        val baseHost = baseUrl.toHttpUrl().host
+        return host == baseHost || host.endsWith(".$baseHost")
+    }
+
+    // Only manga and chapter links map to a manga url, longer paths carry ids the manga url needs
+    override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
+        val directory = mangaUrlDirectory ?: return null
+        val segments = url.pathSegments
+        if (!isSiteHost(url.host) || segments.size !in 2..3 || segments[0] != directory) return null
+
+        val manga = SManga.create().apply { this.url = "/$directory/${segments[1]}" }
+        return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga()
     }
 
     // ============================== Details ======================================
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = mangaUpdateParse(client.get(getMangaUrl(manga), Fetch.DOCUMENT), manga, chapters)
+    ): SMangaUpdate {
+        if (!fetchDetails) fetchChapterList(manga)?.let { return SMangaUpdate(manga, it) }
+        return mangaUpdateParse(client.get(getMangaUrl(manga), Fetch.DOCUMENT), manga, chapters)
+    }
 
     protected open suspend fun mangaUpdateParse(response: Response, manga: SManga, chapters: List<SChapter>): SMangaUpdate {
         val document = response.asJsoup()
-        val updatedManga = mangaDetailsParse(document)
-        val updatedChapters = document.select(chapterListSelector()).map(::chapterFromElement)
+        val updatedManga = mangaDetailsParse(document).apply { url = manga.url }
+        val updatedChapters = fetchChapterList(manga) ?: document.select(chapterListSelector()).map(::chapterFromElement)
 
         return SMangaUpdate(updatedManga, updatedChapters)
     }
 
     protected open fun mangaDetailsParse(document: Document): SManga = SManga.create().apply {
+        document.selectFirst("h1.title-detail")?.let { title = it.text() }
         document.selectFirst("article#item-detail")?.let { info ->
             author = info.select("li.author p.col-xs-8").text()
             status = info.select("li.status p.col-xs-8").text().toStatus()
-            genre = info.select("li.kind p.col-xs-8 a").joinToString { it.text() }
-            thumbnail_url = imageOrNull(info.selectFirst("div.col-image img")!!)
-            val otherName = info.select("h2.other-name").text()
-            description = info.select("div.detail-content p").joinToString("\n") { it.wholeText().trim() } +
-                if (otherName.isNotBlank()) "\n\n${intl["OTHER_NAME"]}: $otherName" else ""
+            genres = info.select("li.kind p.col-xs-8 a").map { it.text() }
+            thumbnailUrl = imageOrNull(info.selectFirst("div.col-image img")!!)
+            description = MarkdownDescription.Builder().apply {
+                info.select("div.detail-content div.shortened > *")
+                    .ifEmpty { info.select("div.detail-content p") }
+                    .forEach { description(it) }
+                field(intl["OTHER_NAME"], info.selectFirst("h2.other-name")?.text())
+            }.build()
         }
     }
 
-    open fun String?.toStatus(): Int {
+    open fun String?.toStatus(): SManga.Status {
         val ongoingWords = listOf("Ongoing", "Updating", "Đang tiến hành", "Đang cập nhật", "Đang thực hiện", "Đang ra", "連載中")
         val completedWords = listOf("Complete", "Completed", "Hoàn thành", "Đã hoàn thành", "Full", "Truyện Full", "完結済み")
         val hiatusWords = listOf("Tạm Ngưng", "Tạm Hoãn")
         return when {
-            this == null -> SManga.UNKNOWN
-            ongoingWords.doesInclude(this) -> SManga.ONGOING
-            completedWords.doesInclude(this) -> SManga.COMPLETED
-            hiatusWords.doesInclude(this) -> SManga.ON_HIATUS
-            else -> SManga.UNKNOWN
+            this == null -> SManga.Status.UNKNOWN
+            ongoingWords.doesInclude(this) -> SManga.Status.ONGOING
+            completedWords.doesInclude(this) -> SManga.Status.COMPLETED
+            hiatusWords.doesInclude(this) -> SManga.Status.ON_HIATUS
+            else -> SManga.Status.UNKNOWN
         }
     }
 
     // ============================== Chapters ======================================
+
+    protected open val useChapterListApi = false
+
+    // Chapters that come from their own request, null when they are on the manga page
+    protected open suspend fun fetchChapterList(manga: SManga): List<SChapter>? = if (useChapterListApi) fetchChapterListApi(manga) else null
+
+    protected open fun chapterListApiUrl(manga: SManga): HttpUrl = "$baseUrl/Comic/Services/ComicService.asmx/ChapterList".toHttpUrl().newBuilder()
+        .addQueryParameter("slug", manga.url.substringAfterLast("/"))
+        .build()
+
+    protected open fun chapterListApiChapterUrl(manga: SManga, chapter: ChapterDto): String = "/truyen-tranh/${manga.url.substringAfterLast("/")}/${chapter.chapterSlug}"
+
+    private suspend fun fetchChapterListApi(manga: SManga): List<SChapter> {
+        val headers = headersBuilder().set("X-Requested-With", "XMLHttpRequest").build()
+        return client.get(chapterListApiUrl(manga), headers, Fetch.XHR.from(getMangaUrl(manga)))
+            .parseAs<ChapterListDto>().data
+            .map { it.toSChapter(chapterListApiChapterUrl(manga, it), chapterListApiDateFormat, dateZone) }
+    }
+
+    private val chapterListApiDateFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.ROOT)
 
     protected open fun chapterFromElement(element: Element): SChapter = SChapter.create().apply {
         element.select("a").let {
             name = it.text()
             setUrlWithoutDomain(it.attr("href"))
         }
-        date_upload = element.select("div.col-xs-4").text().toDate()
+        dateUpload = element.select("div.col-xs-4").text().toDate()
     }
 
     protected open fun chapterListSelector() = "div.list-chapter li.row:not(.heading)"
@@ -181,7 +227,7 @@ abstract class WPComics : KeiSource() {
         val dayWords = listOf("day", "ngày", "日")
         val weekWords = listOf("week", "tuần", "週間")
         val monthWords = listOf("month", "tháng", "月")
-        val yearWords = listOf("year", "năm")
+        val yearWords = listOf("year", "năm", "年")
         val agoWords = listOf("ago", "trước", "前")
 
         return try {
@@ -268,10 +314,28 @@ abstract class WPComics : KeiSource() {
 
     protected class GenreFilter(name: String, pairs: List<Pair<String?, String>>) : UriPartFilter(name, pairs)
 
+    protected class SortFilter(name: String, pairs: List<Pair<String?, String>>) : UriPartFilter(name, pairs)
+
     protected open fun getStatusList(): List<Pair<String?, String>> = listOf(
         Pair(null, intl["STATUS_ALL"]),
         Pair("1", intl["STATUS_ONGOING"]),
         Pair("2", intl["STATUS_COMPLETED"]),
+    )
+
+    protected open fun getSortList(): List<Pair<String?, String>> = emptyList()
+
+    // sort=0 is "Top all" on these sites, the latest updated list is no sort at all
+    protected fun netTruyenSortList(): List<Pair<String?, String>> = listOf(
+        Pair(null, intl["SORT_UPDATED"]),
+        Pair("15", intl["SORT_NEW"]),
+        Pair("10", intl["SORT_TOP_ALL"]),
+        Pair("11", intl["SORT_TOP_MONTH"]),
+        Pair("12", intl["SORT_TOP_WEEK"]),
+        Pair("13", intl["SORT_TOP_DAY"]),
+        Pair("19", intl["SORT_TOP_FOLLOW"]),
+        Pair("20", intl["SORT_FOLLOW"]),
+        Pair("25", intl["SORT_COMMENT"]),
+        Pair("30", intl["SORT_CHAPTER"]),
     )
 
     override val supportsFilterFetching = true
@@ -307,6 +371,7 @@ abstract class WPComics : KeiSource() {
     protected open fun getFilterList(genres: List<Pair<String?, String>>): FilterList = FilterList(
         buildList {
             add(StatusFilter(intl["STATUS"], getStatusList()))
+            getSortList().takeIf { it.isNotEmpty() }?.let { add(SortFilter(intl["SORT"], it)) }
             if (genres.isNotEmpty()) {
                 add(GenreFilter(intl["GENRE"], genres))
             }

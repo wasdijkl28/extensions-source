@@ -3,18 +3,16 @@ package eu.kanade.tachiyomi.multisrc.fansubscat
 import eu.kanade.tachiyomi.AppInfo
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.firstInstance
 import keiyoushi.utils.parseAs
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
 import okhttp3.Headers
 import okhttp3.HttpUrl
@@ -37,11 +35,11 @@ abstract class FansubsCat : KeiSource() {
 
     // Popular
 
-    override suspend fun getPopularManga(page: Int): MangasPage = parseMangaList(client.get("$apiBaseUrl/manga/popular/$page", Fetch.XHR))
+    override suspend fun getPopularMangaList(page: Int): MangasPage = parseMangaList(client.get("$apiBaseUrl/manga/popular/$page", Fetch.XHR))
 
     // Latest
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = parseMangaList(client.get("$apiBaseUrl/manga/recent/$page", Fetch.XHR))
+    override suspend fun getLatestMangaList(page: Int): MangasPage = parseMangaList(client.get("$apiBaseUrl/manga/recent/$page", Fetch.XHR))
 
     // Search
 
@@ -74,17 +72,18 @@ abstract class FansubsCat : KeiSource() {
 
     // Details
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
+    ): SMangaUpdate {
         val slug = manga.url.substringAfterLast('/')
-        val details = async { if (fetchDetails) fetchMangaDetails(slug) else manga }
-        val chapterList = async { if (fetchChapters) fetchChapterList(slug) else chapters }
 
-        SMangaUpdate(details.await(), chapterList.await())
+        return SMangaUpdate(
+            manga = { if (fetchDetails) fetchMangaDetails(slug) else manga },
+            chapters = { if (fetchChapters) fetchChapterList(slug) else chapters },
+        )
     }
 
     override fun getMangaUrl(manga: SManga): String = "$baseUrl/${manga.url}"

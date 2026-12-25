@@ -6,9 +6,8 @@ plugins {
 
 keiyoushi {
     name = "TruyenTuoiTho"
-    versionCode = 6
+    versionCode = 8
     contentWarning = ContentWarning.SAFE
-    libVersion = "1.6"
     theme = "madara"
 
     source {

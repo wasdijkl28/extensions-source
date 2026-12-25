@@ -3,6 +3,13 @@ plugins {
 }
 
 keiyoushi {
-    baseVersionCode = 2
-    libVersion = "1.6"
+    baseVersionCode = 6
+
+    deeplink {
+        path("/..*/user/..*")
+    }
+}
+
+dependencies {
+    implementation("com.github.gpanther:java-nat-sort:natural-comparator-1.1")
 }
